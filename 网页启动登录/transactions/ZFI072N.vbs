@@ -28,7 +28,7 @@ weekEndValue = "{WEEK_END}"
 alvExportDir = "{ALV_EXPORT_DIR}"
 alvExportFilename = "{ALV_EXPORT_FILENAME}"
 scriptDir = "{SCRIPT_DIR}"
-exportTimeoutMs = 180000
+exportTimeoutMs = 610000
 alvExportReady = False
 alvExportMethod = ""
 alvHelperLoaded = False
@@ -588,26 +588,35 @@ Function FileExistsAndNotEmpty(filePath)
 End Function
 
 Function WaitForFileReady(filePath, timeoutMs)
-   Dim fso, waited, size1, size2
+   Dim fso, waited, stableChecks, previousSize, currentSize
    On Error Resume Next
    WaitForFileReady = False
    waited = 0
+   stableChecks = 0
+   previousSize = -1
    Set fso = CreateObject("Scripting.FileSystemObject")
    Do While waited <= timeoutMs
       Err.Clear
       If fso.FileExists(filePath) Then
-         size1 = fso.GetFile(filePath).Size
-         WScript.Sleep 500
-         size2 = fso.GetFile(filePath).Size
-         If Err.Number = 0 And CLng(size2) > 0 And CLng(size1) = CLng(size2) Then
-            WaitForFileReady = True
-            Err.Clear
-            Exit Function
+         currentSize = CLng(fso.GetFile(filePath).Size)
+         If Err.Number = 0 And currentSize > 0 And currentSize = previousSize Then
+            stableChecks = stableChecks + 1
+            If stableChecks >= 4 Then
+               WaitForFileReady = True
+               Err.Clear
+               Exit Function
+            End If
+         Else
+            stableChecks = 0
          End If
+         If Err.Number = 0 Then previousSize = currentSize
+      Else
+         stableChecks = 0
+         previousSize = -1
       End If
       Err.Clear
       WScript.Sleep 500
-      waited = waited + 1000
+      waited = waited + 500
    Loop
 End Function
 
@@ -683,43 +692,6 @@ Function ExportedExcelProcessExists(filePath)
       End If
    Next
    Err.Clear
-End Function
-
-Function TerminateExportedExcelProcesses(filePath)
-   Dim fso, wmi, processes, proc, targetPath, commandLine, result
-   On Error Resume Next
-   TerminateExportedExcelProcesses = 0
-   If Trim(CStr(filePath)) = "" Then Exit Function
-   Set fso = CreateObject("Scripting.FileSystemObject")
-   targetPath = LCase(Replace(fso.GetAbsolutePathName(CStr(filePath)), "/", "\"))
-   Err.Clear
-   Set wmi = GetObject("winmgmts:\\.\root\cimv2")
-   If Err.Number <> 0 Or Not IsObject(wmi) Then
-      WScript.Echo "WARN: WMI unavailable for path-scoped Excel cleanup - " & Err.Description
-      Err.Clear
-      Exit Function
-   End If
-   Set processes = wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='EXCEL.EXE'")
-   If Err.Number <> 0 Then
-      WScript.Echo "WARN: failed to query Excel processes for export cleanup - " & Err.Description
-      Err.Clear
-      Exit Function
-   End If
-   For Each proc In processes
-      commandLine = ""
-      If Not IsNull(proc.CommandLine) Then commandLine = LCase(Replace(CStr(proc.CommandLine), "/", "\"))
-      If InStr(commandLine, targetPath) > 0 Then
-         Err.Clear
-         result = proc.Terminate()
-         If Err.Number = 0 Then
-            TerminateExportedExcelProcesses = TerminateExportedExcelProcesses + 1
-            WScript.Echo "INFO: terminated exported Excel process pid=" & CStr(proc.ProcessId) & " for " & CStr(filePath)
-         Else
-            WScript.Echo "WARN: failed to terminate exported Excel process pid=" & CStr(proc.ProcessId) & " - " & Err.Description
-         End If
-         Err.Clear
-      End If
-   Next
 End Function
 
 Function WaitForExportedExcelClosed(filePath, timeoutMs)
@@ -798,7 +770,7 @@ Sub ScheduleExcelCloseHelper(targetPath)
 End Sub
 
 Function CloseExportedExcelWorkbook(filePath)
-   Dim excelApp, wb, i, targetPath, workbookPath, targetName, closedCount, fso, waited, terminatedCount
+   Dim excelApp, wb, i, targetPath, workbookPath, targetName, closedCount, fso, waited
    On Error Resume Next
    CloseExportedExcelWorkbook = False
    closedCount = 0
@@ -843,29 +815,25 @@ Function CloseExportedExcelWorkbook(filePath)
          excelApp.Quit
          WScript.Echo "INFO: quit Excel after exported workbook close"
       End If
+      CloseExportedExcelWorkbook = True
+      Err.Clear
+      Exit Function
    Else
       ScheduleExcelCloseHelper filePath
       WScript.Echo "INFO: exported Excel workbook not visible yet; scheduled delayed close for " & targetName
    End If
 
-   If ExportedExcelProcessExists(filePath) Then
-      terminatedCount = TerminateExportedExcelProcesses(filePath)
-      If terminatedCount > 0 Then
-         If Not WaitForExportedExcelClosed(filePath, 15000) Then
-            Fail "exported Excel process still open after path-scoped cleanup: " & CStr(filePath), 8
-         End If
-      Else
-         If Not WaitForExportedExcelClosed(filePath, 15000) Then
-            Fail "exported Excel process still open and could not be cleaned: " & CStr(filePath), 8
-         End If
-      End If
+   If ExportedExcelProcessExists(filePath) And Not WaitForExportedExcelClosed(filePath, 15000) Then
+      CloseExportedExcelWorkbook = AlvForceCloseExportedExcelProcess(filePath)
+      If CloseExportedExcelWorkbook Then Exit Function
+      Fail "exported Excel process still open after graceful and forced close; staging file retained: " & CStr(filePath), 8
    End If
 
    If Not ExportedWorkbookIsOpen(filePath) Then
       WScript.Echo "INFO: exported Excel workbook closed or was not open=" & CStr(filePath)
       CloseExportedExcelWorkbook = True
    Else
-      WScript.Echo "WARN: exported Excel workbook still appears open after cleanup timeout=" & CStr(filePath)
+      WScript.Echo "WARN: exported Excel workbook remains open after graceful close timeout=" & CStr(filePath)
    End If
    Err.Clear
 End Function
@@ -947,7 +915,9 @@ Function ExportAlvIfConfigured(exportDir, exportFilename, timeoutMs)
    If Not WaitForFileReady(alvOutputFile, timeoutMs) Then Fail "ALV export file was not created before timeout: " & alvOutputFile, 8
 
    WScript.Echo "INFO: ALV export file ready=" & alvOutputFile
-   If Not CloseExportedExcelWorkbook(alvOutputFile) Then Fail "ALV export workbook could not be closed safely: " & alvOutputFile, 8
+   If Not CloseExportedExcelWorkbook(alvOutputFile) Then
+      If Not AlvForceCloseExportedExcelProcess(alvOutputFile) Then Fail "ALV export workbook could not be closed safely: " & alvOutputFile, 8
+   End If
    WScript.Echo "INFO: exported Excel cleanup confirmed=" & alvOutputFile
    WScript.Echo "OUTPUT_FILE=" & alvOutputFile
    alvExportReady = True

@@ -190,14 +190,32 @@ Function AlvFileReady(filePath)
 End Function
 
 Function AlvWaitForFileReady(filePath, timeoutMs)
-   Dim waited
+   Dim waited, stableChecks, previousSize, currentSize, fso
    On Error Resume Next
+   AlvWaitForFileReady = False
    waited = 0
+   stableChecks = 0
+   previousSize = -1
+   Set fso = CreateObject("Scripting.FileSystemObject")
    Do While waited <= CLng(timeoutMs)
-      If AlvFileReady(filePath) Then
-         AlvWaitForFileReady = True
-         Exit Function
+      Err.Clear
+      If fso.FileExists(CStr(filePath)) Then
+         currentSize = CLng(fso.GetFile(CStr(filePath)).Size)
+         If Err.Number = 0 And currentSize > 0 And currentSize = previousSize Then
+            stableChecks = stableChecks + 1
+            If stableChecks >= 4 Then
+               AlvWaitForFileReady = True
+               Exit Function
+            End If
+         Else
+            stableChecks = 0
+         End If
+         If Err.Number = 0 Then previousSize = currentSize
+      Else
+         stableChecks = 0
+         previousSize = -1
       End If
+      Err.Clear
       WScript.Sleep 500
       waited = waited + 500
    Loop
@@ -268,10 +286,39 @@ Function AlvElapsedMilliseconds(startedSeconds)
    AlvElapsedMilliseconds = CLng((currentSeconds - startedSeconds) * 1000)
 End Function
 
+Sub AlvCaptureRecoverySessions()
+   Dim gui, app, conn, candidate, i, j, hwnd, sid, client, user
+   On Error Resume Next
+   WScript.Echo "ALV_RECOVERY_SNAPSHOT_BEGIN"
+   Err.Clear
+   Set gui = GetObject("SAPGUI")
+   Set app = gui.GetScriptingEngine
+   If Err.Number <> 0 Then Exit Sub
+   For i = 0 To app.Children.Count - 1
+      Err.Clear
+      Set conn = app.Children.Item(CInt(i))
+      If Err.Number <> 0 Then Exit Sub
+      For j = 0 To conn.Children.Count - 1
+         Err.Clear
+         Set candidate = conn.Children.Item(CInt(j))
+         hwnd = CStr(candidate.findById("wnd[0]").Handle)
+         sid = CStr(candidate.Info.SystemName)
+         client = CStr(candidate.Info.Client)
+         user = CStr(candidate.Info.User)
+         If Err.Number <> 0 Then Exit Sub
+         WScript.Echo "ALV_RECOVERY_SESSION=" & hwnd & "|" & sid & "|" & client & "|" & user
+      Next
+   Next
+   If Err.Number = 0 Then WScript.Echo "ALV_RECOVERY_SNAPSHOT_END"
+   Err.Clear
+End Sub
+
 Function AlvPressExportEntry(sapSession, timeoutMs)
    Dim grid, waited, lastError, startedAt, popupDetail
    On Error Resume Next
    AlvPressExportEntry = False
+   WScript.Echo "ALV_EXPORT_BEGIN"
+   AlvCaptureRecoverySessions
    waited = 0
    lastError = ""
    startedAt = Timer
@@ -446,20 +493,88 @@ Function AlvExportedWorkbookIsOpen(filePath)
    Err.Clear
 End Function
 
+Function AlvForceCloseExportedExcelProcess(filePath)
+   Dim fso, network, wmi, scripts, script, candidates, candidate, currentSession, scriptCount
+   Dim targetPath, approvedRoot, commandLine, ownerUser, ownerDomain, ownerResult, code, pending, retry
+   On Error Resume Next
+   Err.Clear
+   AlvForceCloseExportedExcelProcess = False
+   Set fso = CreateObject("Scripting.FileSystemObject")
+   targetPath = LCase(fso.GetAbsolutePathName(CStr(filePath)))
+   approvedRoot = "d:\rpa\" & ChrW(&H4E34) & ChrW(&H65F6) & ChrW(&H6587) & ChrW(&H4EF6) & "\alv" & ChrW(&H672C) & ChrW(&H5730) & ChrW(&H6682) & ChrW(&H5B58) & "\"
+   If Err.Number <> 0 Then Exit Function
+   If Left(targetPath, Len(approvedRoot)) <> approvedRoot Or LCase(fso.GetExtensionName(targetPath)) <> "xlsx" Then Exit Function
+   Set network = CreateObject("WScript.Network")
+   Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+   If Err.Number <> 0 Then Exit Function
+   currentSession = -1
+   scriptCount = 0
+   Set scripts = wmi.ExecQuery("SELECT ProcessId, SessionId, CommandLine FROM Win32_Process WHERE Name='cscript.exe' OR Name='wscript.exe'")
+   For Each script In scripts
+      If Not IsNull(script.CommandLine) Then
+         If InStr(LCase(CStr(script.CommandLine)), LCase(WScript.ScriptFullName)) > 0 Then
+            currentSession = CLng(script.SessionId)
+            scriptCount = scriptCount + 1
+         End If
+      End If
+   Next
+   If Err.Number <> 0 Or scriptCount <> 1 Or currentSession < 0 Then Exit Function
+   For retry = 0 To 20
+      pending = 0
+      Err.Clear
+      Set candidates = wmi.ExecQuery("SELECT * FROM Win32_Process WHERE Name='EXCEL.EXE'")
+      If Err.Number <> 0 Then Exit Function
+      For Each candidate In candidates
+         commandLine = ""
+         If Not IsNull(candidate.CommandLine) Then commandLine = LCase(Replace(CStr(candidate.CommandLine), "/", "\"))
+         If CLng(candidate.SessionId) = currentSession Then
+            ownerUser = ""
+            ownerDomain = ""
+            Err.Clear
+            ownerResult = candidate.GetOwner(ownerUser, ownerDomain)
+            If Err.Number <> 0 Or ownerResult <> 0 Then Exit Function
+            If LCase(ownerUser) = LCase(network.UserName) And LCase(ownerDomain) = LCase(network.UserDomain) Then
+            pending = pending + 1
+            If retry = 0 Then
+               code = candidate.Terminate()
+               If Err.Number <> 0 Or code <> 0 Then Exit Function
+               WScript.Echo "WARN: force closed dedicated-account Excel process pid=" & CStr(candidate.ProcessId) & "; triggerFile=" & CStr(filePath)
+            End If
+            End If
+         End If
+      Next
+      If Err.Number <> 0 Then Exit Function
+      If pending = 0 Then
+         AlvForceCloseExportedExcelProcess = True
+         Exit Function
+      End If
+      WScript.Sleep 250
+   Next
+End Function
+
 Function AlvCloseExportedExcelWorkbook(filePath)
    Dim targetPath, waited, excelApp, workbookIndex, workbook, workbookPath
-   Dim wmi, procs, proc, cmd, closedCount, terminatedCount
+   Dim closedCount, lastCloseError, workbookCount
    On Error Resume Next
    AlvCloseExportedExcelWorkbook = False
    targetPath = LCase(Replace(CStr(filePath), "/", "\"))
    waited = 0
+   lastCloseError = "Excel workbook was not attached"
 
    Do While waited <= 30000
       closedCount = 0
-      terminatedCount = 0
       Err.Clear
       Set excelApp = GetObject(, "Excel.Application")
+      If Err.Number <> 0 Then lastCloseError = "Excel attach error=" & CStr(Err.Number) & ": " & Err.Description
       If Err.Number = 0 And IsObject(excelApp) Then
+         Err.Clear
+         workbookCount = excelApp.Workbooks.Count
+         If Err.Number = 0 Then
+            lastCloseError = "target not found in attached Excel instance; workbookCount=" & CStr(workbookCount)
+         Else
+            lastCloseError = "Excel workbooks error=" & CStr(Err.Number) & ": " & Err.Description
+         End If
+         Err.Clear
          excelApp.DisplayAlerts = False
          For workbookIndex = excelApp.Workbooks.Count To 1 Step -1
             Err.Clear
@@ -468,6 +583,7 @@ Function AlvCloseExportedExcelWorkbook(filePath)
             If Err.Number = 0 And IsObject(workbook) Then workbookPath = LCase(Replace(CStr(workbook.FullName), "/", "\"))
             If Err.Number = 0 And workbookPath = targetPath Then
                workbook.Close False
+               If Err.Number <> 0 Then lastCloseError = "Excel close error=" & CStr(Err.Number) & ": " & Err.Description
                If Err.Number = 0 Then
                   closedCount = closedCount + 1
                   WScript.Echo "INFO: closed exported Excel workbook=" & CStr(filePath)
@@ -478,28 +594,11 @@ Function AlvCloseExportedExcelWorkbook(filePath)
          If closedCount > 0 Then
             WScript.Sleep 500
             If excelApp.Workbooks.Count = 0 Then excelApp.Quit
-            Exit Do
+            AlvCloseExportedExcelWorkbook = True
+            Err.Clear
+            Exit Function
          End If
       End If
-
-      Err.Clear
-      Set wmi = GetObject("winmgmts:\\.\root\cimv2")
-      If Err.Number = 0 And IsObject(wmi) Then
-         Set procs = wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='EXCEL.EXE'")
-         If Err.Number = 0 Then
-            For Each proc In procs
-               cmd = ""
-               If Not IsNull(proc.CommandLine) Then cmd = LCase(Replace(CStr(proc.CommandLine), "/", "\"))
-               If InStr(cmd, targetPath) > 0 Then
-                  proc.Terminate()
-                  terminatedCount = terminatedCount + 1
-               End If
-               Err.Clear
-            Next
-         End If
-      End If
-
-      If terminatedCount > 0 Then WScript.Echo "INFO: terminated exported Excel process count=" & CStr(terminatedCount)
 
       WScript.Sleep 500
       If Not AlvExportedWorkbookIsOpen(filePath) Then
@@ -517,7 +616,8 @@ Function AlvCloseExportedExcelWorkbook(filePath)
       WScript.Echo "INFO: exported Excel workbook closed after final check=" & CStr(filePath)
       AlvCloseExportedExcelWorkbook = True
    Else
-      WScript.Echo "WARN: exported Excel workbook still appears open after cleanup timeout=" & CStr(filePath)
+      WScript.Echo "WARN: exported Excel workbook remains open after graceful close timeout=" & CStr(filePath) & "; diagnostic=" & lastCloseError
+      AlvCloseExportedExcelWorkbook = AlvForceCloseExportedExcelProcess(filePath)
    End If
    Err.Clear
 End Function

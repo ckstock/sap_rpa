@@ -7,6 +7,7 @@ using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -17,6 +18,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Xml.Linq;
 
 namespace SapWebLauncher;
 
@@ -45,6 +47,7 @@ static class Program
     private const int ScheduleTriggerLookbackMinutes = 15;
     private const string TestDateOverrideEnvironmentName = "test888";
     private const int NotificationWorkerTimeoutSeconds = 12;
+    private const int AlvExportWatchdogTimeoutSeconds = 600;
     private const string Zfi057TbtcoJobName = "ZFI057";
     private const int Zfi057TbtcoPollTimeoutSeconds = 600;
     private const int Zfi057TbtcoPollIntervalSeconds = 10;
@@ -81,6 +84,10 @@ static class Program
     private static readonly object SapLoginStateLock = new();
     private static readonly TimeSpan SapLoginFailureCooldown = TimeSpan.FromMinutes(2);
     private static SapLoginFailure? LastSapLoginFailure;
+    private static int ForceSapTakeoverAfterAlvTimeout;
+    private static SapRunParams? PendingAlvRecoveryParams;
+    private static int SapRecoveryQueuePaused;
+    private static string SapRecoveryQueuePauseMessage = "";
     private static readonly HttpClient NotificationHttpClient = new()
     {
         Timeout = TimeSpan.FromSeconds(8)
@@ -1521,7 +1528,15 @@ WHERE t.tcode=$tcode AND t.enabled=1;
 
     static bool ShouldTakeOverSapMultiLogon(SapRunParams p)
     {
-        return ResolveSapMultiLogonPolicy(p.MultiLogonPolicy).Equals("takeover", StringComparison.OrdinalIgnoreCase);
+        return Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1 ||
+               ResolveSapMultiLogonPolicy(p.MultiLogonPolicy).Equals("takeover", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool ShouldPauseQueueAfterSapRecoveryFailure(RunResultRequest result)
+    {
+        return Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1 &&
+               IsFailureRunStatus(result.Status) &&
+               !result.Logs.Any(line => line.Message.Contains("ALV_EXPORT_WATCHDOG_TIMEOUT", StringComparison.OrdinalIgnoreCase));
     }
 
     static int FirstPresent(int? first, int? second, int fallback)
@@ -7818,13 +7833,16 @@ LIMIT $limit OFFSET $offset;
         long queuedCount = CountQueuedRuns(connection);
         var nextRuns = LoadNextRunSummaries(connection, limit);
         bool queueDisabled = IsQueueDisabled();
-        string mode = queueDisabled ? "disabled" : "serial";
+        bool recoveryPaused = Volatile.Read(ref SapRecoveryQueuePaused) == 1;
+        string mode = queueDisabled ? "disabled" : recoveryPaused ? "paused" : "serial";
 
         return new
         {
             mode,
             queueMode = mode,
             serial = !queueDisabled,
+            recoveryPaused,
+            recoveryPauseMessage = recoveryPaused ? SapRecoveryQueuePauseMessage : "",
             running,
             runningRunId = running?.RunId ?? "",
             queuedCount,
@@ -7833,7 +7851,9 @@ LIMIT $limit OFFSET $offset;
             staleRunningTimeoutHours = StaleRunningTimeoutHours,
             message = queueDisabled
                 ? "Queue worker is disabled; runs can be queued but will not execute until the worker is enabled."
-                : "SAP GUI execution is serial: one running task owns the desktop session, while later submissions wait in priority and queued time order."
+                : recoveryPaused
+                    ? SapRecoveryQueuePauseMessage
+                    : "SAP GUI execution is serial: one running task owns the desktop session, while later submissions wait in priority and queued time order."
         };
     }
 
@@ -8197,6 +8217,12 @@ WHERE r.run_id=$runId;
         {
             try
             {
+                if (Volatile.Read(ref SapRecoveryQueuePaused) == 1)
+                {
+                    Thread.Sleep(1500);
+                    continue;
+                }
+
                 MarkStaleRunningRuns();
                 var item = ClaimNextQueuedRun();
                 if (item == null)
@@ -8217,6 +8243,8 @@ WHERE r.run_id=$runId;
 
     static QueuedRunWorkItem? ClaimNextQueuedRun()
     {
+        if (Volatile.Read(ref SapRecoveryQueuePaused) == 1)
+            return null;
         InitializeDatabase(seedFromScripts: false);
         using var connection = OpenDatabaseConnection();
         using var tx = connection.BeginTransaction();
@@ -8324,12 +8352,39 @@ WHERE run_id=$runId;
             var result = ShouldRunZfi057Workflow(pars)
                 ? ExecuteZfi057Workflow(pars)
                 : LaunchSapGuiAndExecute(pars);
+            ApplySapSessionFailureCircuitBreaker(result);
             CompleteRun(item.RunId, result);
+            // Recover without claiming or failing the next business task.
+            if (Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1 && Volatile.Read(ref SapRecoveryQueuePaused) == 0)
+            {
+                var recoveryParams = PendingAlvRecoveryParams ?? pars;
+                ClearSapLoginFailure(recoveryParams);
+                var recovery = LaunchSapGuiAndExecute(recoveryParams, loginOnly: true);
+                if (!IsSuccessResult(recovery))
+                {
+                    SapRecoveryQueuePauseMessage = "SAP 导出超时后的重新登录失败，队列已暂停，后续任务保留排队。请检查 SAP 登录/重复登录弹窗后重启 API。";
+                    Interlocked.Exchange(ref SapRecoveryQueuePaused, 1);
+                    AppendRunLog(item.RunId, "ERROR", $"{SapRecoveryQueuePauseMessage} {recovery.Message}");
+                    NotifyRunEvent(item.RunId, "failure", SapRecoveryQueuePauseMessage);
+                }
+                else
+                {
+                    PendingAlvRecoveryParams = null;
+                    AppendRunLog(item.RunId, "INFO", "ALV_WATCHDOG_RECOVERY_READY: fresh SAP login confirmed; next queued task may execute; failed task is not rerun.");
+                }
+            }
         }
         catch (Exception ex)
         {
             Log($"队列执行失败: runId={item.RunId}, {ex}");
-            CompleteRun(item.RunId, FailedRunResult(ex.Message, started));
+            if (Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1)
+            {
+                SapRecoveryQueuePauseMessage = "SAP 导出超时后的恢复发生异常，队列已暂停；请检查 SAP 会话后再恢复执行。";
+                Interlocked.Exchange(ref SapRecoveryQueuePaused, 1);
+            }
+            var failed = FailedRunResult(ex.Message, started);
+            ApplySapSessionFailureCircuitBreaker(failed);
+            CompleteRun(item.RunId, failed);
         }
     }
 
@@ -8464,6 +8519,16 @@ WHERE run_id=$runId;
 
                 AddWorkflowLog(aggregate, "step 2", $"query: {BuildZfi057Step2InputSummary(step2, area, plant, plantIndex + 1, plants.Length, materialItems.Length)}");
                 var step2Result = LaunchSapGuiAndExecute(step2);
+                if (Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1 || Volatile.Read(ref SapRecoveryQueuePaused) == 1)
+                {
+                    AddStepResult(aggregate, $"step 2 ZFI057 plant={plant}", step2Result);
+                    aggregate.Status = "failed";
+                    aggregate.SapStatusType = "E";
+                    aggregate.Message = $"ZFI057 stopped after ALV export failure; businessArea={area}; plant={plant}; {step2Result.Message}";
+                    aggregate.SapStatusText = aggregate.Message;
+                    aggregate.DurationMs = EnsureDuration(0, started);
+                    return aggregate;
+                }
                 if (!IsSuccessResult(step2Result) && IsZfi057Step2NoDataResult(step2Result))
                 {
                     scopeStep2NoDataSkipped++;
@@ -8503,6 +8568,15 @@ WHERE run_id=$runId;
             }
 
             var step3Closure = ExecuteZfi057Step3ScopeClosure(aggregate, p, area, plants, scopeStep2Success, step2StartedUtc);
+            if (Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1 || Volatile.Read(ref SapRecoveryQueuePaused) == 1)
+            {
+                aggregate.Status = "failed";
+                aggregate.SapStatusType = "E";
+                aggregate.Message = $"ZFI057 stopped: SAP GUI recovery is required; businessArea={area}; {step3Closure.Message}";
+                aggregate.SapStatusText = aggregate.Message;
+                aggregate.DurationMs = EnsureDuration(0, started);
+                return aggregate;
+            }
             if (!step3Closure.Success)
             {
                 string message = FirstNonEmpty(step3Closure.Message, "step3 closure failed");
@@ -13105,9 +13179,11 @@ ORDER BY 1;
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 
-    static RunResultRequest LaunchSapGuiAndExecute(SapRunParams p)
+    static RunResultRequest LaunchSapGuiAndExecute(SapRunParams p, bool loginOnly = false)
     {
         var started = DateTime.UtcNow;
+        if (!loginOnly && (Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1 || Volatile.Read(ref SapRecoveryQueuePaused) == 1))
+            return FailedRunResult("SAP GUI recovery pending; no further report step was executed.", started);
         if (p.TCode.Equals("ZFI072A", StringComparison.OrdinalIgnoreCase) &&
             string.IsNullOrWhiteSpace(p.Plants))
         {
@@ -13117,7 +13193,23 @@ ORDER BY 1;
             return FailedRunResult(message, started);
         }
 
-        var initialProbe = ProbeSapSession(p, StrictSapSessionMatching);
+        bool forceTakeoverRequired = Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1;
+        bool requireTargetSapSession = StrictSapSessionMatching || forceTakeoverRequired;
+        var initialProbe = ProbeSapSession(p, requireTargetSapSession);
+        if (forceTakeoverRequired && initialProbe.Ready)
+        {
+            Log($"ALV watchdog recovery requires a fresh SAP login; closing target sessions before takeover. {initialProbe.Details}");
+            CleanupSapGuiSessionAfterRun(p);
+            initialProbe = ProbeSapSession(p, strictMatch: true);
+            if (initialProbe.Ready)
+            {
+                string message = "ALV 导出超时后无法清理旧 SAP 会话，已阻止复用旧会话。";
+                Log($"SAP recovery did not clear the old target session; login takeover will not be skipped. {initialProbe.Details}");
+                RememberSapLoginFailure(p, message);
+                return FailedRunResult(message, started);
+            }
+        }
+
         if (initialProbe.Ready)
         {
             Log($"Detected ready SAP GUI session; skip sapshcut login. {initialProbe.Details}");
@@ -13131,9 +13223,10 @@ ORDER BY 1;
                     ClearSapLoginFailure(p);
                     Log($"SAP login or multi-logon dialog handled before sapshcut login. {takeOverDetail}");
                     Thread.Sleep(1000);
-                    initialProbe = ProbeSapSession(p, StrictSapSessionMatching);
+                    initialProbe = ProbeSapSession(p, requireTargetSapSession);
                     if (initialProbe.Ready)
                     {
+                        Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 0);
                         Log($"Detected ready SAP GUI session after dialog handling; skip sapshcut login. {initialProbe.Details}");
                     }
                     else
@@ -13158,7 +13251,7 @@ ORDER BY 1;
                             CleanupSapGuiSessionAfterRun(p);
                         }
                         Thread.Sleep(1000);
-                        initialProbe = ProbeSapSession(p, StrictSapSessionMatching);
+                        initialProbe = ProbeSapSession(p, requireTargetSapSession);
                     }
 
                     if (!initialProbe.Ready && initialProbe.HasPendingLoginDialog)
@@ -13179,13 +13272,14 @@ ORDER BY 1;
             {
                 Log($"Detected ready SAP GUI session; skip sapshcut login. {initialProbe.Details}");
             }
-            else if (StrictSapSessionMatching && initialProbe.HasBlockingSapGui)
+            else if (requireTargetSapSession && initialProbe.HasBlockingSapGui)
             {
                 string message = "SAP GUI has open windows but target login session is not ready. " +
                     "Close SAP login or multi-logon dialogs before submitting another queued run. " +
                     $"Probe: {initialProbe.Details}";
                 Console.Error.WriteLine(message);
                 Log(message);
+                RememberSapLoginFailure(p, message);
                 return FailedRunResult(message, started);
             }
 
@@ -13194,6 +13288,7 @@ ORDER BY 1;
             {
                 Console.Error.WriteLine("未找到 sapshcut.exe，请安装 SAP GUI");
                 Log("未找到 sapshcut.exe，请安装 SAP GUI");
+                RememberSapLoginFailure(p, "未找到 sapshcut.exe，请安装 SAP GUI");
                 return FailedRunResult("未找到 sapshcut.exe，请安装 SAP GUI", started);
             }
 
@@ -13204,6 +13299,7 @@ ORDER BY 1;
                     $"Last failure: {recentFailure.Details}";
                 Console.Error.WriteLine(message);
                 Log(message);
+                RememberSapLoginFailure(p, message);
                 return FailedRunResult(message, started);
             }
 
@@ -13254,10 +13350,11 @@ ORDER BY 1;
                 }
 
                 Log($"SAP GUI started; waiting for logged-in scripting session before running VBS. mode={attempt.Name}");
-                loginProbe = WaitForReadySapSession(p, StrictSapSessionMatching, TimeSpan.FromSeconds(35), TimeSpan.FromSeconds(2));
+                loginProbe = WaitForReadySapSession(p, requireTargetSapSession, TimeSpan.FromSeconds(35), TimeSpan.FromSeconds(2));
                 if (loginProbe.Ready)
                 {
                     ClearSapLoginFailure(p);
+                    Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 0);
                     Log($"SAP GUI login is ready. mode={attempt.Name}, {loginProbe.Details}");
                     break;
                 }
@@ -13269,10 +13366,11 @@ ORDER BY 1;
                     {
                         loginDiagnostics = AppendDiagnostic(loginDiagnostics, $"{attempt.Name}: handled pending SAP login dialog: {takeOverDetail}");
                         Log($"SAP login or multi-logon dialog handled. mode={attempt.Name}, {takeOverDetail}");
-                        loginProbe = WaitForReadySapSession(p, StrictSapSessionMatching, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(1));
+                        loginProbe = WaitForReadySapSession(p, requireTargetSapSession, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(1));
                         if (loginProbe.Ready)
                         {
                             ClearSapLoginFailure(p);
+                            Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 0);
                             Log($"SAP GUI login is ready after dialog handling. mode={attempt.Name}, {loginProbe.Details}");
                         }
                     }
@@ -13283,7 +13381,7 @@ ORDER BY 1;
                         {
                             loginDiagnostics = AppendDiagnostic(loginDiagnostics, $"{attempt.Name}: closed stale local SAP login window: {closeDetail}");
                             Log($"Closed stale local SAP login window after launch. mode={attempt.Name}, {closeDetail}");
-                            loginProbe = ProbeSapSession(p, StrictSapSessionMatching);
+                            loginProbe = ProbeSapSession(p, requireTargetSapSession);
                             if (!loginProbe.HasPendingLoginDialog)
                                 continue;
                         }
@@ -13314,8 +13412,11 @@ ORDER BY 1;
 
         try
         {
+            if (loginOnly)
+                return new RunResultRequest { Status = "success", SapStatusType = "S", Message = "Fresh target SAP login ready; no report executed." };
             var result = ExecuteViaGuiScripting(p);
             result.DurationMs = EnsureDuration(result.DurationMs, started);
+            ApplySapSessionFailureCircuitBreaker(result);
             Console.WriteLine($"{p.TCode} 执行完成");
             Log($"{p.TCode} 执行完成");
             return result;
@@ -13324,7 +13425,9 @@ ORDER BY 1;
         {
             Console.Error.WriteLine($"{p.TCode} 执行失败: {ex.Message}");
             Log($"{p.TCode} 执行失败: {ex}");
-            return FailedRunResult(ex.Message, started);
+            var failed = FailedRunResult(ex.Message, started);
+            ApplySapSessionFailureCircuitBreaker(failed);
+            return failed;
         }
     }
 
@@ -13658,7 +13761,8 @@ ORDER BY 1;
         bool emptyUser = Regex.IsMatch(details, @"(?i)\buser=([,;]|$)");
         bool targetNotFound = details.Contains("logged-in target SAP session not found", StringComparison.OrdinalIgnoreCase);
 
-        return (loginProgram && loginTransaction) ||
+        return details.Contains("MULTI_LOGON_PENDING", StringComparison.OrdinalIgnoreCase) ||
+               (loginProgram && loginTransaction) ||
                (loginProgram && loginScreen) ||
                (targetNotFound && emptyUser && (loginTransaction || loginScreen));
     }
@@ -14033,6 +14137,29 @@ WScript.Quit 4
         {
             LastSapLoginFailure = new SapLoginFailure(SapLoginFailureKey(p), DateTime.UtcNow, details);
         }
+        PauseQueueForSapSessionFailure(details);
+    }
+
+    static void PauseQueueForSapSessionFailure(string details)
+    {
+        SapRecoveryQueuePauseMessage = "SAP 会话断线或登录未恢复，已暂停领取任务；后续任务保留排队，不会逐条报失败。请检查 SAP 连接/登录弹窗后重启 API。原因：" + Truncate(details, 600);
+        Interlocked.Exchange(ref SapRecoveryQueuePaused, 1);
+        Log($"SAP_SESSION_CIRCUIT_OPEN: {SapRecoveryQueuePauseMessage}");
+    }
+
+    static void ApplySapSessionFailureCircuitBreaker(RunResultRequest result)
+    {
+        if (!IsFailureRunStatus(result.Status)) return;
+        // Export recovery already owns cleanup and a login-only attempt before the next queue claim.
+        if (Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout) == 1 && Volatile.Read(ref SapRecoveryQueuePaused) == 0) return;
+        string details = string.Join("; ", result.Message, result.SapStatusText,
+            string.Join("; ", result.Logs.Select(line => line.Message)));
+        if (!SapSessionFailurePolicy.IsSessionFailure(details)) return;
+        if (result.Logs.Any(line => line.Message.StartsWith("SAP_SESSION_CIRCUIT_OPEN:", StringComparison.Ordinal))) return;
+        PauseQueueForSapSessionFailure(details);
+        result.Logs.Add(new RunLogLine { Level = "ERROR", Message = "SAP_SESSION_CIRCUIT_OPEN: remaining tasks are kept queued; no next task was consumed." });
+        if (!result.Message.Contains("后续任务保留排队", StringComparison.Ordinal))
+            result.Message += "；SAP 会话恢复失败，后续任务保留排队，未继续执行。";
     }
 
     static void ClearSapLoginFailure(SapRunParams p)
@@ -14143,7 +14270,7 @@ WScript.Quit 4
     static SapSessionProbeResult ProbeSapSession(SapRunParams p, bool strictMatch)
     {
         string probeFile = Path.Combine(Path.GetTempPath(), $"sap_rpa_probe_{Guid.NewGuid():N}.vbs");
-        string targetSystem = strictMatch ? p.System : "";
+        string targetSystem = strictMatch ? BuildSapTargetSystemMatcher(p) : "";
         string targetClient = strictMatch ? p.Client : "";
         string targetUser = strictMatch ? p.User : "";
         string probeScript = $"""
@@ -14166,10 +14293,42 @@ If Err.Number <> 0 Or Not IsObject(application) Or application.Children.Count = 
    WScript.Quit 2
 End If
 detail = "connections=" & application.Children.Count
+Function SystemMatches(ByVal value)
+   On Error Resume Next
+   SystemMatches = False
+   If Trim(CStr(targetSystem)) = "" Then
+      SystemMatches = True
+      Exit Function
+   End If
+   Dim parts, idx, item
+   parts = Split(CStr(targetSystem), "|")
+   For idx = 0 To UBound(parts)
+      item = Trim(CStr(parts(idx)))
+      If item <> "" And UCase(Trim(CStr(value))) = UCase(item) Then
+         SystemMatches = True
+         Exit Function
+      End If
+   Next
+End Function
 Function SessionLooksReady(candidate)
-   Dim candidateUser, candidateTransaction, candidateOkcd
+   On Error Resume Next
+   Dim candidateUser, candidateTransaction, candidateOkcd, candidateModal, takeoverOption, modalIndex
    SessionLooksReady = False
    If Not IsObject(candidate) Then Exit Function
+   For modalIndex = 1 To 3
+      Err.Clear
+      Set takeoverOption = candidate.findById("wnd[" & modalIndex & "]/usr/radMULTI_LOGON_OPT1")
+      If Err.Number = 0 And IsObject(takeoverOption) Then
+         detail = detail & "; MULTI_LOGON_PENDING"
+         Exit Function
+      End If
+   Next
+   Err.Clear
+   Set candidateModal = candidate.findById("wnd[1]")
+   If Err.Number = 0 And IsObject(candidateModal) Then
+      detail = detail & "; blocking SAP modal window"
+      Exit Function
+   End If
    Err.Clear
    candidateUser = Trim(CStr(candidate.Info.User))
    candidateTransaction = UCase(Trim(CStr(candidate.Info.Transaction)))
@@ -14196,7 +14355,7 @@ For i = 0 To application.Children.Count - 1
             currentUser = Trim(CStr(session.Info.User))
             currentTransaction = Trim(CStr(session.Info.Transaction))
             detail = detail & "; session[" & i & "," & j & "].system=" & currentSystem & ",client=" & currentClient & ",user=" & currentUser & ",transaction=" & currentTransaction & ",program=" & session.Info.Program & ",screen=" & session.Info.ScreenNumber
-            If (Trim(CStr(targetSystem)) = "" Or UCase(currentSystem) = UCase(Trim(CStr(targetSystem)))) And (Trim(CStr(targetClient)) = "" Or currentClient = Trim(CStr(targetClient))) And (Trim(CStr(targetUser)) = "" Or UCase(currentUser) = UCase(Trim(CStr(targetUser)))) Then
+            If SystemMatches(currentSystem) And (Trim(CStr(targetClient)) = "" Or currentClient = Trim(CStr(targetClient))) And (Trim(CStr(targetUser)) = "" Or UCase(currentUser) = UCase(Trim(CStr(targetUser)))) Then
                If SessionLooksReady(session) Then
                   foundTarget = True
                   Exit For
@@ -14209,7 +14368,7 @@ For i = 0 To application.Children.Count - 1
           currentSystem = Trim(CStr(session.Info.SystemName))
           currentClient = Trim(CStr(session.Info.Client))
           currentUser = Trim(CStr(session.Info.User))
-          If (Trim(CStr(targetSystem)) = "" Or UCase(currentSystem) = UCase(Trim(CStr(targetSystem)))) And (Trim(CStr(targetClient)) = "" Or currentClient = Trim(CStr(targetClient))) And (Trim(CStr(targetUser)) = "" Or UCase(currentUser) = UCase(Trim(CStr(targetUser)))) Then
+          If SystemMatches(currentSystem) And (Trim(CStr(targetClient)) = "" Or currentClient = Trim(CStr(targetClient))) And (Trim(CStr(targetUser)) = "" Or UCase(currentUser) = UCase(Trim(CStr(targetUser)))) Then
              If SessionLooksReady(session) Then
                 foundTarget = True
                 Exit For
@@ -14533,20 +14692,102 @@ WScript.Quit 0
             if (proc == null)
                 return FailedRunResult("无法启动 cscript.exe 执行 VBS", started);
 
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-            var stderrTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(TimeSpan.FromSeconds(timeoutSeconds + 10)))
+            var outputLock = new object();
+            var stdoutFinished = new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            var stderrFinished = new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+            var stdOutBuilder = new StringBuilder();
+            var stdErrBuilder = new StringBuilder();
+            var recoveryTargets = new SapGuiRecoveryTargets();
+            var exportProgress = new AlvExportProgress(alvExportTarget.FullPath, TimeSpan.FromSeconds(AlvExportWatchdogTimeoutSeconds));
+            proc.OutputDataReceived += (_, eventArgs) =>
             {
-                keepTempFile = true;
-                try
+                if (eventArgs.Data == null)
                 {
-                    proc.Kill(entireProcessTree: true);
-                }
-                catch (Exception killEx)
-                {
-                    Log($"VBS 超时后终止失败: {killEx.Message}");
+                    stdoutFinished.TrySetResult(true);
+                    return;
                 }
 
+                string line = eventArgs.Data;
+                lock (outputLock)
+                {
+                    stdOutBuilder.AppendLine(line);
+                    recoveryTargets.Observe(line);
+                    exportProgress.Observe(line);
+                }
+
+                if (line.Contains("INFO: ALV export target dir=", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("INFO: submitted ALV export file=", StringComparison.OrdinalIgnoreCase) ||
+                    line.StartsWith("OUTPUT_FILE=", StringComparison.OrdinalIgnoreCase))
+                    Log($"VBS export progress: {line}");
+            };
+            proc.ErrorDataReceived += (_, eventArgs) =>
+            {
+                if (eventArgs.Data == null)
+                {
+                    stderrFinished.TrySetResult(true);
+                    return;
+                }
+                lock (outputLock)
+                    stdErrBuilder.AppendLine(eventArgs.Data);
+            };
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            string waitOutcome = AlvExportProgress.WaitForExit(proc, exportProgress, TimeSpan.FromSeconds(timeoutSeconds + 10));
+            bool exportWatchdogTriggered = waitOutcome == "export-timeout";
+            bool processTimeoutTriggered = waitOutcome == "process-timeout";
+            string timedOutAlvExportFile = exportProgress.FilePath;
+            if (waitOutcome != "exited") keepTempFile = true;
+
+            if (!proc.HasExited)
+            {
+                try { proc.Kill(entireProcessTree: true); }
+                catch (Exception killEx) { Log($"VBS 超时后终止失败: {killEx.Message}"); }
+            }
+            bool scriptStopped = proc.WaitForExit(10_000);
+            if (!scriptStopped)
+            {
+                keepTempFile = true;
+                SapRecoveryQueuePauseMessage = "超时 VBS 无法终止，队列已暂停，禁止继续操作 SAP。";
+                Interlocked.Exchange(ref SapRecoveryQueuePaused, 1);
+                return FailedRunResult(SapRecoveryQueuePauseMessage, started);
+            }
+            if (!stdoutFinished.Task.Wait(5000) || !stderrFinished.Task.Wait(5000))
+            {
+                keepTempFile = true;
+                SapRecoveryQueuePauseMessage = "VBS 退出后输出管道未关闭，队列已暂停，需确认没有遗留脚本进程。";
+                Interlocked.Exchange(ref SapRecoveryQueuePaused, 1);
+                return FailedRunResult(SapRecoveryQueuePauseMessage, started);
+            }
+
+            string stdOut;
+            string stdErr;
+            lock (outputLock)
+            {
+                stdOut = stdOutBuilder.ToString();
+                stdErr = stdErrBuilder.ToString();
+            }
+
+            if (exportWatchdogTriggered)
+            {
+                lock (outputLock)
+                    PrepareAlvFailureRecovery(p, recoveryTargets, timedOutAlvExportFile);
+                var watchdogFailure = FailedRunResult(
+                    $"ALV 导出超过 {AlvExportWatchdogTimeoutSeconds / 60} 分钟，看门狗已终止当前 VBS、关闭目标 SAP 会话并将任务标记失败；下个排队任务将重新登录。导出文件: {timedOutAlvExportFile}",
+                    started);
+                watchdogFailure.Logs.Add(new RunLogLine
+                {
+                    Level = "ERROR",
+                    Message = $"ALV_EXPORT_WATCHDOG_TIMEOUT seconds={AlvExportWatchdogTimeoutSeconds}; exportFile={timedOutAlvExportFile}; tempScriptRetained={tmpFile}"
+                });
+                foreach (string line in stdOut.Split('\n').Select(line => line.TrimEnd('\r')).Where(line => line.Length > 0).TakeLast(200))
+                    watchdogFailure.Logs.Add(new RunLogLine { Level = "INFO", Message = line });
+                return watchdogFailure;
+            }
+
+            if (processTimeoutTriggered)
+            {
+                keepTempFile = true;
                 var timedOut = FailedRunResult($"VBS 执行超过 {timeoutSeconds} 秒，已终止；脚本已保留: {tmpFile}", started);
                 timedOut.Logs.Add(new RunLogLine
                 {
@@ -14556,8 +14797,6 @@ WScript.Quit 0
                 return timedOut;
             }
 
-            string stdOut = stdoutTask.GetAwaiter().GetResult();
-            string stdErr = stderrTask.GetAwaiter().GetResult();
             string mergedOutput = string.Join(Environment.NewLine,
                 new[] { stdOut.Trim(), stdErr.Trim() }.Where(s => !string.IsNullOrWhiteSpace(s)));
 
@@ -14571,6 +14810,19 @@ WScript.Quit 0
             {
                 Console.WriteLine(stdErr.Trim());
                 Log($"VBS 错误输出: {stdErr.Trim()}");
+            }
+
+            if (exportProgress.Active && (proc.ExitCode != 0 || stdOut.Contains("ERROR:", StringComparison.OrdinalIgnoreCase)))
+            {
+                var exportFailure = BuildRunResultFromVbs(stdOut, stdErr, proc.ExitCode, started);
+                if (!IsNoDataRunStatus(exportFailure.Status))
+                {
+                    keepTempFile = true;
+                    PrepareAlvFailureRecovery(p, recoveryTargets, exportProgress.FilePath);
+                    exportFailure.Status = "failed";
+                    exportFailure.Logs.Add(new RunLogLine { Level = "ERROR", Message = "ALV_EXPORT_RECOVERY_REQUIRED: export failed before completion; next task remains queued until SAP recovery succeeds." });
+                    return exportFailure;
+                }
             }
 
             if (proc?.ExitCode != 0 && proc?.ExitCode != null)
@@ -14637,8 +14889,22 @@ WScript.Quit 0
 
             var parsed = BuildRunResultFromVbs(stdOut, stdErr, proc?.ExitCode ?? 0, started);
             RecoverReportedAlvFiles(p.TCode, stdOut, parsed);
+            if (SupportsAlvExport(p.TCode) && parsed.Status.Equals("success", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    ValidateReportedAlvFiles(parsed);
+                }
+                catch (Exception ex)
+                {
+                    parsed.Status = "failed";
+                    parsed.Message = $"SAP ALV Excel file is missing, incomplete, or has an invalid format: {ex.Message}";
+                    parsed.Logs.Add(new RunLogLine { Level = "ERROR", Message = parsed.Message });
+                    PrepareAlvFailureRecovery(p, recoveryTargets, exportProgress.FilePath);
+                }
+            }
 
-            if (UsesDirectPlantAlvOutput(p.TCode) && parsed.Files.Count > 0)
+            if (UsesDirectPlantAlvOutput(p.TCode) && parsed.Status.Equals("success", StringComparison.OrdinalIgnoreCase) && parsed.Files.Count > 0)
             {
                 string plantForLog = FirstNonEmpty(FirstCsvValue(effectivePlants), p.Plant, p.BusinessArea, p.FactoryGroup, "scope");
                 parsed.Files = NormalizeDirectPlantAlvFiles(
@@ -14814,6 +15080,238 @@ WScript.Quit 0
             result.Message = $"ALV export was created locally but could not be archived to network storage: {ex.Message}";
             result.Logs.Add(new RunLogLine { Level = "ERROR", Message = result.Message });
             return false;
+        }
+    }
+
+    static void PrepareAlvFailureRecovery(SapRunParams p, SapGuiRecoveryTargets targets, string exportFile)
+    {
+        PendingAlvRecoveryParams = CloneSapRunParams(p);
+        Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 1);
+        if (!TerminateExcelProcessForAlvExport(exportFile))
+        {
+            SapRecoveryQueuePauseMessage = "Excel 故障恢复未能确认专用执行账号的 Excel 进程清零，队列已暂停，后续任务保留排队。";
+            Interlocked.Exchange(ref SapRecoveryQueuePaused, 1);
+        }
+        // Kill the pre-identified process first: COM may be blocked by a native timeout dialog.
+        if (!targets.TerminateTargets(BuildSapTargetSystemMatcher(p), p.Client, p.User, Log))
+        {
+            ForceCloseSapGuiConnectionsAfterAlvTimeout(p);
+            SapRecoveryQueuePauseMessage = "SAP 导出故障后无法安全确认并清理目标 SAP GUI 进程，队列已暂停，请人工检查超时连接弹窗。";
+            Interlocked.Exchange(ref SapRecoveryQueuePaused, 1);
+        }
+    }
+
+    static void ForceCloseSapGuiConnectionsAfterAlvTimeout(SapRunParams p)
+    {
+        string cleanupFile = Path.Combine(Path.GetTempPath(), $"sap_rpa_force_close_{Guid.NewGuid():N}.vbs");
+        string targetSystems = BuildSapTargetSystemMatcher(p);
+        string targetClient = p.Client;
+        string targetUser = p.User;
+        string cleanupScript = $"""
+On Error Resume Next
+Dim SapGuiAuto, application, connection, session, i, j, targetSystems, targetClient, targetUser
+Dim currentSystem, currentClient, currentUser, hasTarget, hasNonTarget, closedCount, skippedCount
+targetSystems = "{VbsEscape(targetSystems)}"
+targetClient = "{VbsEscape(targetClient)}"
+targetUser = "{VbsEscape(targetUser)}"
+closedCount = 0
+skippedCount = 0
+Set SapGuiAuto = GetObject("SAPGUI")
+If Err.Number <> 0 Or Not IsObject(SapGuiAuto) Then
+   WScript.Echo "FORCE_CLOSE: SAPGUI not available"
+   WScript.Quit 1
+End If
+Err.Clear
+Set application = SapGuiAuto.GetScriptingEngine
+If Err.Number <> 0 Or Not IsObject(application) Then
+   WScript.Echo "FORCE_CLOSE: scripting engine not available"
+   WScript.Quit 2
+End If
+Function SystemMatches(ByVal value)
+   On Error Resume Next
+   SystemMatches = False
+   If Trim(CStr(targetSystems)) = "" Then
+      SystemMatches = True
+      Exit Function
+   End If
+   Dim parts, idx, item
+   parts = Split(CStr(targetSystems), "|")
+   For idx = 0 To UBound(parts)
+      item = Trim(CStr(parts(idx)))
+      If item <> "" And UCase(Trim(CStr(value))) = UCase(item) Then
+         SystemMatches = True
+         Exit Function
+      End If
+   Next
+End Function
+For i = application.Children.Count - 1 To 0 Step -1
+   Err.Clear
+   Set connection = application.Children.Item(CInt(i))
+   If Err.Number = 0 And IsObject(connection) Then
+      hasTarget = False
+      hasNonTarget = False
+      For j = connection.Children.Count - 1 To 0 Step -1
+         Err.Clear
+         Set session = connection.Children.Item(CInt(j))
+         If Err.Number = 0 And IsObject(session) Then
+            currentSystem = Trim(CStr(session.Info.SystemName))
+            currentClient = Trim(CStr(session.Info.Client))
+            currentUser = Trim(CStr(session.Info.User))
+            If SystemMatches(currentSystem) And _
+               (Trim(CStr(targetClient)) = "" Or currentClient = Trim(CStr(targetClient))) And _
+               (Trim(CStr(targetUser)) = "" Or UCase(currentUser) = UCase(Trim(CStr(targetUser)))) Then
+               hasTarget = True
+               WScript.Echo "FORCE_CLOSE: target session system=" & currentSystem & ", client=" & currentClient & ", user=" & currentUser
+            Else
+               hasNonTarget = True
+               skippedCount = skippedCount + 1
+               WScript.Echo "FORCE_CLOSE: preserve non-target session system=" & currentSystem & ", client=" & currentClient & ", user=" & currentUser
+            End If
+         End If
+      Next
+      If hasTarget And Not hasNonTarget Then
+         Err.Clear
+         connection.CloseConnection
+         If Err.Number = 0 Then
+            closedCount = closedCount + 1
+            WScript.Echo "FORCE_CLOSE: closed target SAP GUI connection"
+         Else
+            WScript.Echo "FORCE_CLOSE: connection close failed - " & Err.Description
+            Err.Clear
+         End If
+      ElseIf hasTarget Then
+         WScript.Echo "FORCE_CLOSE: preserved mixed-user SAP GUI connection to avoid closing a non-target session"
+      End If
+   End If
+Next
+WScript.Echo "FORCE_CLOSE: completed; connectionsClosed=" & closedCount & ", nonTargetSessionsPreserved=" & skippedCount
+""";
+
+        try
+        {
+            File.WriteAllText(cleanupFile, cleanupScript, Encoding.Unicode);
+            var psi = new ProcessStartInfo(ResolveCscriptPath(), $"//T:20 //nologo \"{cleanupFile}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                Log("ALV watchdog could not start SAP connection cleanup script");
+                return;
+            }
+            if (!proc.WaitForExit(25_000))
+            {
+                proc.Kill(entireProcessTree: true);
+                Log("ALV watchdog SAP connection cleanup timed out");
+                return;
+            }
+            string output = proc.StandardOutput.ReadToEnd().Trim();
+            string error = proc.StandardError.ReadToEnd().Trim();
+            Log($"ALV watchdog forced SAP connection cleanup: exit={proc.ExitCode}; {output} {error}".Trim());
+        }
+        catch (Exception ex)
+        {
+            Log($"ALV watchdog forced SAP connection cleanup failed: {ex.Message}");
+        }
+        finally
+        {
+            try { if (File.Exists(cleanupFile)) File.Delete(cleanupFile); }
+            catch { }
+        }
+    }
+
+    static bool TerminateExcelProcessForAlvExport(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        if (!IsApprovedLocalAlvStagingDirectory(Path.GetDirectoryName(filePath) ?? "", AlvExportStagingDirectory))
+        {
+            Log($"ALV timeout Excel cleanup refused path outside local staging: {filePath}");
+            return false;
+        }
+
+        int sessionId = Process.GetCurrentProcess().SessionId;
+        string cleanupFile = Path.Combine(Path.GetTempPath(), $"sap_rpa_excel_timeout_{Guid.NewGuid():N}.vbs");
+        string cleanupScript = $"""
+On Error Resume Next
+Dim wmi, procs, proc, ownerUser, ownerDomain, ownerResult, terminatedCount, pending, attempt, code
+terminatedCount = 0
+Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+If Err.Number <> 0 Or Not IsObject(wmi) Then WScript.Quit 1
+For attempt = 0 To 40
+   pending = 0
+   Err.Clear
+   Set procs = wmi.ExecQuery("SELECT * FROM Win32_Process WHERE Name='EXCEL.EXE'")
+   If Err.Number <> 0 Then WScript.Quit 2
+      For Each proc In procs
+         If CLng(proc.SessionId) = {sessionId} Then
+            ownerUser = ""
+            ownerDomain = ""
+            Err.Clear
+            ownerResult = proc.GetOwner(ownerUser, ownerDomain)
+            If Err.Number <> 0 Or ownerResult <> 0 Then WScript.Quit 3
+            If LCase(ownerUser) = LCase("{VbsEscape(Environment.UserName)}") And LCase(ownerDomain) = LCase("{VbsEscape(Environment.UserDomainName)}") Then
+               pending = pending + 1
+               If attempt = 0 Then
+                  code = proc.Terminate()
+                  If Err.Number <> 0 Or code <> 0 Then WScript.Quit 4
+                  terminatedCount = terminatedCount + 1
+               End If
+            End If
+         End If
+      Next
+   If Err.Number <> 0 Then WScript.Quit 5
+   If pending = 0 Then
+      WScript.Echo "EXCEL_TIMEOUT_CLEANUP: terminated=" & CStr(terminatedCount) & "; remaining=0; scope=dedicated-account-session"
+      WScript.Quit 0
+   End If
+   WScript.Sleep 250
+Next
+WScript.Echo "EXCEL_TIMEOUT_CLEANUP_FAILED: remaining=" & CStr(pending)
+WScript.Quit 6
+""";
+
+        try
+        {
+            File.WriteAllText(cleanupFile, cleanupScript, Encoding.Unicode);
+            var psi = new ProcessStartInfo(ResolveCscriptPath(), $"//T:15 //nologo \"{cleanupFile}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                Log($"ALV timeout Excel cleanup could not start cscript: {Path.GetFileName(filePath)}");
+                return false;
+            }
+            if (!proc.WaitForExit(20_000))
+            {
+                proc.Kill(entireProcessTree: true);
+                Log($"ALV timeout Excel cleanup timed out: {Path.GetFileName(filePath)}");
+                return false;
+            }
+            string output = proc.StandardOutput.ReadToEnd().Trim();
+            string error = proc.StandardError.ReadToEnd().Trim();
+            Log($"ALV timeout Excel cleanup: file={filePath}; exit={proc.ExitCode}; {output} {error}".Trim());
+            return proc.ExitCode == 0 && output.Contains("remaining=0; scope=dedicated-account-session", StringComparison.Ordinal);
+        }
+        catch (Exception ex)
+        {
+            Log($"ALV timeout Excel cleanup failed for {filePath}: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(cleanupFile)) File.Delete(cleanupFile); }
+            catch { }
         }
     }
 
@@ -15094,6 +15592,155 @@ WScript.Quit 0
         {
             Console.WriteLine($"[{name}] {(ok ? "PASS" : "FAIL")} - {detail}");
             if (ok) passed++; else failed++;
+        }
+
+        {
+            string[] infrastructureErrors = { "EP1: auto logout (maximum user idle time exceeded)",
+                "SAP login did not produce a ready scripting session", "RPC server is unavailable",
+                "SAP GUI has open windows but target login session is not ready", "SAP 登录配置不完整" };
+            string[] businessErrors = { "没有数据", "没有工厂0001权限", "ALV workbook file not found",
+                "ALV export was created locally but could not be archived to network storage", "VBS exit code 8" };
+            Check("Session failure classifier isolates infrastructure errors", infrastructureErrors.All(SapSessionFailurePolicy.IsSessionFailure)
+                && businessErrors.All(value => !SapSessionFailurePolicy.IsSessionFailure(value)), "logout/login/RPC vs no-data/authorization/archive");
+
+            int previousPaused = Volatile.Read(ref SapRecoveryQueuePaused);
+            int previousForce = Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout);
+            string previousReason = SapRecoveryQueuePauseMessage;
+            try
+            {
+                Interlocked.Exchange(ref SapRecoveryQueuePaused, 0);
+                Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 0);
+                var sessionFailure = new RunResultRequest { Status = "failed", Message = "VBS failed" };
+                sessionFailure.Logs.Add(new RunLogLine { Level = "INFO", Message = infrastructureErrors[0] });
+                ApplySapSessionFailureCircuitBreaker(sessionFailure);
+                ApplySapSessionFailureCircuitBreaker(sessionFailure);
+                Check("Disconnected SAP pauses claims without consuming the next queued run",
+                    Volatile.Read(ref SapRecoveryQueuePaused) == 1 && ClaimNextQueuedRun() == null
+                    && sessionFailure.Logs.Count(line => line.Message.StartsWith("SAP_SESSION_CIRCUIT_OPEN:", StringComparison.Ordinal)) == 1,
+                    "failure in streamed output detected; repeated classification is idempotent");
+
+                Interlocked.Exchange(ref SapRecoveryQueuePaused, 0);
+                Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 1);
+                ApplySapSessionFailureCircuitBreaker(new RunResultRequest { Status = "failed", Message = infrastructureErrors[0] });
+                Check("Prepared export recovery is allowed to relogin before queue resumes", Volatile.Read(ref SapRecoveryQueuePaused) == 0,
+                    "session classifier does not suppress the pending login-only recovery");
+
+                Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 0);
+                foreach (string message in businessErrors)
+                    ApplySapSessionFailureCircuitBreaker(new RunResultRequest { Status = "failed", Message = message });
+                ApplySapSessionFailureCircuitBreaker(new RunResultRequest { Status = "no_data", Message = infrastructureErrors[0] });
+                Check("Business errors and no-data do not open session circuit", Volatile.Read(ref SapRecoveryQueuePaused) == 0,
+                    "no blanket queue stop for business or archive failures");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref SapRecoveryQueuePaused, previousPaused);
+                Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, previousForce);
+                SapRecoveryQueuePauseMessage = previousReason;
+            }
+        }
+
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), $"sap_rpa_selftest_xlsx_validation_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempRoot);
+            string validPath = Path.Combine(tempRoot, "valid.xlsx");
+            string invalidPath = Path.Combine(tempRoot, "invalid.xlsx");
+            bool validAccepted = false;
+            bool invalidRejected = false;
+            try
+            {
+                using (var workbook = new XLWorkbook())
+                {
+                    workbook.Worksheets.Add("Data").Cell("A1").Value = "valid";
+                    workbook.SaveAs(validPath);
+                }
+                var valid = new RunResultRequest();
+                valid.Files.Add(new RunFile { Path = validPath });
+                ValidateReportedAlvFiles(valid);
+                validAccepted = true;
+
+                File.WriteAllBytes(invalidPath, new byte[] { 0x50, 0x4B, 0x03, 0x04, 0x00, 0x00 });
+                var invalid = new RunResultRequest();
+                invalid.Files.Add(new RunFile { Path = invalidPath });
+                try { ValidateReportedAlvFiles(invalid); }
+                catch (Exception ex) when (ex is InvalidDataException or System.Xml.XmlException or IOException) { invalidRejected = true; }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[ALV workbook validation] setup failed: {ex.Message}");
+            }
+            finally
+            {
+                try { Directory.Delete(tempRoot, recursive: true); }
+                catch { }
+            }
+            Check("ALV workbook validation accepts complete XLSX and rejects truncated XLSX", validAccepted && invalidRejected,
+                $"validAccepted={validAccepted}; invalidRejected={invalidRejected}");
+        }
+
+        {
+            int previousForceTakeover = Volatile.Read(ref ForceSapTakeoverAfterAlvTimeout);
+            Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, 1);
+            try
+            {
+                var failPolicy = new SapRunParams { MultiLogonPolicy = "fail" };
+                var watchdogFailure = new RunResultRequest { Status = "failed" };
+                watchdogFailure.Logs.Add(new RunLogLine { Level = "ERROR", Message = "ALV_EXPORT_WATCHDOG_TIMEOUT seconds=600" });
+                var reloginFailure = new RunResultRequest { Status = "failed", Message = "SAP login did not produce a ready scripting session" };
+                bool takeoverOverridesFailPolicy = ShouldTakeOverSapMultiLogon(failPolicy);
+                bool watchdogTaskDoesNotPauseQueue = !ShouldPauseQueueAfterSapRecoveryFailure(watchdogFailure);
+                bool failedReloginPausesQueue = ShouldPauseQueueAfterSapRecoveryFailure(reloginFailure);
+                Check("ALV timeout forces SAP multi-logon takeover and pauses only on recovery failure",
+                    takeoverOverridesFailPolicy && watchdogTaskDoesNotPauseQueue && failedReloginPausesQueue,
+                    $"takeover={takeoverOverridesFailPolicy}; watchdogContinues={watchdogTaskDoesNotPauseQueue}; loginFailurePauses={failedReloginPausesQueue}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref ForceSapTakeoverAfterAlvTimeout, previousForceTakeover);
+            }
+        }
+
+        {
+            var targets = new SapGuiRecoveryTargets();
+            bool incompleteRejected = !targets.TerminateTargets("EP1", "888", "TEST_USER", _ => { });
+            targets.Observe("ALV_RECOVERY_SNAPSHOT_BEGIN");
+            targets.Observe("ALV_RECOVERY_SESSION=invalid");
+            targets.Observe("ALV_RECOVERY_SNAPSHOT_END");
+            bool invalidRejected = !targets.TerminateTargets("EP1", "888", "TEST_USER", _ => { });
+            Check("SAP recovery refuses incomplete or invalid process identity snapshots", incompleteRejected && invalidRejected,
+                $"incompleteRejected={incompleteRejected}; invalidRejected={invalidRejected}");
+            Check("SAP multi-logon popup is not treated as ready", DetectPendingSapLoginDialog("MULTI_LOGON_PENDING"),
+                "MULTI_LOGON_PENDING is detected before transaction execution");
+        }
+
+        {
+            string script = Path.Combine(Path.GetTempPath(), $"sap_rpa_watchdog_test_{Guid.NewGuid():N}.vbs");
+            bool hungDetected = false;
+            bool completedNotTimedOut = false;
+            try
+            {
+                File.WriteAllText(script, "WScript.Echo \"ALV_EXPORT_BEGIN\"\r\nWScript.Sleep 30000\r\n", Encoding.Unicode);
+                var psi = new ProcessStartInfo(ResolveCscriptPath(), $"//nologo \"{script}\"")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+                };
+                using var child = Process.Start(psi) ?? throw new InvalidOperationException("Unable to start watchdog test child");
+                var progress = new AlvExportProgress("test.xlsx", TimeSpan.FromMilliseconds(500));
+                child.OutputDataReceived += (_, data) => { if (data.Data != null) progress.Observe(data.Data); };
+                child.BeginOutputReadLine();
+                string outcome = AlvExportProgress.WaitForExit(child, progress, TimeSpan.FromSeconds(5));
+                if (!child.HasExited) child.Kill(entireProcessTree: true);
+                hungDetected = outcome == "export-timeout" && child.WaitForExit(5000);
+
+                var completed = new AlvExportProgress("test.xlsx", TimeSpan.FromMilliseconds(20));
+                completed.Observe("ALV_EXPORT_BEGIN");
+                completed.Observe("OUTPUT_FILE=test.xlsx");
+                Thread.Sleep(30);
+                completedNotTimedOut = !completed.Active && !completed.Expired;
+            }
+            finally { try { File.Delete(script); } catch { } }
+            Check("ALV watchdog terminates silent VBS child and ignores completed exports", hungDetected && completedNotTimedOut,
+                $"hungDetected={hungDetected}; completedNotTimedOut={completedNotTimedOut}");
         }
 
         {
@@ -18476,6 +19123,63 @@ Item1=PRD
         catch (Exception ex)
         {
             AppendRunLog(runId, "WARN", $"failed to schedule safe Excel close for exported workbook: {ex.Message}");
+        }
+    }
+
+    static void ValidateReportedAlvFiles(RunResultRequest result)
+    {
+        foreach (RunFile file in result.Files)
+        {
+            string path = Environment.ExpandEnvironmentVariables(file.Path ?? "");
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                throw new InvalidDataException($"ALV export file reported by VBS is missing: {path}");
+
+            string extension = Path.GetExtension(path);
+            if (extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase))
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: false);
+                ZipArchiveEntry contentTypes = archive.GetEntry("[Content_Types].xml")
+                    ?? throw new InvalidDataException("XLSX is missing [Content_Types].xml");
+                ZipArchiveEntry workbookEntry = archive.GetEntry("xl/workbook.xml")
+                    ?? throw new InvalidDataException("XLSX is missing xl/workbook.xml");
+
+                XDocument contentTypesXml;
+                using (Stream entryStream = contentTypes.Open())
+                    contentTypesXml = XDocument.Load(entryStream);
+                XDocument workbookXml;
+                using (Stream entryStream = workbookEntry.Open())
+                    workbookXml = XDocument.Load(entryStream);
+
+                var worksheets = archive.Entries.Where(entry =>
+                    entry.FullName.StartsWith("xl/worksheets/", StringComparison.OrdinalIgnoreCase) &&
+                    entry.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)).ToList();
+                foreach (ZipArchiveEntry worksheet in worksheets)
+                {
+                    using Stream entryStream = worksheet.Open();
+                    using var reader = System.Xml.XmlReader.Create(entryStream, new System.Xml.XmlReaderSettings
+                    {
+                        DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                        XmlResolver = null
+                    });
+                    while (reader.Read()) { }
+                }
+                bool hasSheetDefinition = workbookXml.Descendants().Any(element => element.Name.LocalName == "sheet");
+                if (contentTypesXml.Root == null || worksheets.Count == 0 || !hasSheetDefinition)
+                    throw new InvalidDataException("XLSX package has no valid worksheet definition or worksheet data");
+            }
+            else if (extension.Equals(".xls", StringComparison.OrdinalIgnoreCase))
+            {
+                byte[] signature = new byte[8];
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (stream.Read(signature, 0, signature.Length) != signature.Length ||
+                    !signature.SequenceEqual(new byte[] { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 }))
+                    throw new InvalidDataException("XLS file does not have an OLE compound-document signature");
+            }
+            else
+            {
+                throw new InvalidDataException($"Unsupported ALV workbook extension: {extension}");
+            }
         }
     }
 

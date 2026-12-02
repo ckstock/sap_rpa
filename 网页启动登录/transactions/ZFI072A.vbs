@@ -37,7 +37,7 @@ longRunTimeoutMs = 3600000
 If CsvContains(plantsCsv, "9301") Then longRunTimeoutMs = 7200000
 saveTimeoutMs = 600000
 saveButtonTimeoutMs = 120000
-exportTimeoutMs = 180000
+exportTimeoutMs = 610000
 noDataResult = False
 alvExportReady = False
 fatalError = False
@@ -625,26 +625,35 @@ Function FileExistsAndNotEmpty(filePath)
 End Function
 
 Function WaitForFileReady(filePath, timeoutMs)
-   Dim fso, waited, size1, size2
+   Dim fso, waited, stableChecks, previousSize, currentSize
    On Error Resume Next
    WaitForFileReady = False
    waited = 0
+   stableChecks = 0
+   previousSize = -1
    Set fso = CreateObject("Scripting.FileSystemObject")
    Do While waited <= timeoutMs
       Err.Clear
       If fso.FileExists(filePath) Then
-         size1 = fso.GetFile(filePath).Size
-         WScript.Sleep 500
-         size2 = fso.GetFile(filePath).Size
-         If Err.Number = 0 And CLng(size2) > 0 And CLng(size1) = CLng(size2) Then
-            WaitForFileReady = True
-            Err.Clear
-            Exit Function
+         currentSize = CLng(fso.GetFile(filePath).Size)
+         If Err.Number = 0 And currentSize > 0 And currentSize = previousSize Then
+            stableChecks = stableChecks + 1
+            If stableChecks >= 4 Then
+               WaitForFileReady = True
+               Err.Clear
+               Exit Function
+            End If
+         Else
+            stableChecks = 0
          End If
+         If Err.Number = 0 Then previousSize = currentSize
+      Else
+         stableChecks = 0
+         previousSize = -1
       End If
       Err.Clear
       WScript.Sleep 500
-      waited = waited + 1000
+      waited = waited + 500
    Loop
 End Function
 
@@ -695,7 +704,6 @@ End Function
 
 Function CloseExportedExcelWorkbook(filePath)
    Dim excelApp, wb, i, targetPath, workbookPath, closedCount, waited
-   Dim wmi, procs, proc, cmd, terminatedCount
    On Error Resume Next
    CloseExportedExcelWorkbook = False
    If Trim(CStr(filePath)) = "" Then Exit Function
@@ -704,7 +712,6 @@ Function CloseExportedExcelWorkbook(filePath)
 
    Do While waited <= 30000
       closedCount = 0
-      terminatedCount = 0
       Err.Clear
       Set excelApp = GetObject(, "Excel.Application")
       If Err.Number = 0 And IsObject(excelApp) Then
@@ -728,24 +735,14 @@ Function CloseExportedExcelWorkbook(filePath)
          Next
       End If
 
-      Err.Clear
-      Set wmi = GetObject("winmgmts:\\.\root\cimv2")
-      If Err.Number = 0 And IsObject(wmi) Then
-         Set procs = wmi.ExecQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='EXCEL.EXE'")
-         If Err.Number = 0 Then
-            For Each proc In procs
-               cmd = ""
-               If Not IsNull(proc.CommandLine) Then cmd = LCase(Replace(CStr(proc.CommandLine), "/", "\"))
-               If InStr(cmd, targetPath) > 0 Then
-                  proc.Terminate()
-                  terminatedCount = terminatedCount + 1
-               End If
-               Err.Clear
-            Next
-         End If
+      If closedCount > 0 Then
+         Err.Clear
+         If excelApp.Workbooks.Count = 0 Then excelApp.Quit
+         CloseExportedExcelWorkbook = True
+         Err.Clear
+         Exit Function
       End If
 
-      If terminatedCount > 0 Then WScript.Echo "INFO: terminated exported Excel process count=" & CStr(terminatedCount)
       WScript.Sleep 500
 
       If Not ExportedWorkbookIsOpen(filePath) Then
@@ -768,7 +765,8 @@ Function CloseExportedExcelWorkbook(filePath)
       WScript.Echo "INFO: exported Excel workbook closed after final check=" & CStr(filePath)
       CloseExportedExcelWorkbook = True
    Else
-      WScript.Echo "WARN: exported Excel workbook still appears open after cleanup timeout=" & CStr(filePath)
+      WScript.Echo "WARN: exported Excel workbook remains open after graceful close timeout=" & CStr(filePath)
+      CloseExportedExcelWorkbook = AlvForceCloseExportedExcelProcess(filePath)
    End If
    Err.Clear
 End Function
