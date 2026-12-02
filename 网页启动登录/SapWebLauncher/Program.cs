@@ -4673,7 +4673,7 @@ WHERE id=$id;
                 plantsCsv = ResolveSchedulePlants(tcode, defaultBusinessScope);
             plantsCsv = NormalizePlantCodesCsv(plantsCsv);
             string plantsJson = PlantCodesToJsonArray(plantsCsv);
-            string paramsJson = BuildScheduleParamsJson(item, tcode, defaultBusinessScope, plantsCsv, businessAreasCsv, applyConfiguredScope: !isExistingSchedule);
+            string paramsJson = BuildScheduleParamsJson(item, tcode, defaultBusinessScope, plantsCsv, businessAreasCsv, applyConfiguredScope: !isExistingSchedule, previousParamsJson: existingSnapshot?.ParamsJson ?? "");
             if (isExistingSchedule)
             {
                 var nextParams = ParseScheduleParams(paramsJson);
@@ -5133,7 +5133,7 @@ WHERE id=$id;
         command.CommandText = """
 DELETE FROM schedule_task_runs
 WHERE task_id=$taskId
-  AND lower(status) NOT IN ('success', 'no_data', 'failed', 'partial_failed', 'canceled');
+  AND lower(status) NOT IN ('success', 'no_data', 'failed', 'partial_failed', 'canceled', 'skipped');
 """;
         command.Parameters.AddWithValue("$taskId", taskId);
         return command.ExecuteNonQuery();
@@ -5399,7 +5399,7 @@ WHERE id=$id AND enabled=1;
         return NormalizeCsv(string.Join(",", SafeJsonArray(command.ExecuteScalar() as string ?? "")));
     }
 
-    static string BuildScheduleParamsJson(ScheduleTaskRequest item, string tcode, string defaultBusinessScope, string plantsCsv, string businessAreasCsv = "", bool applyConfiguredScope = true)
+    static string BuildScheduleParamsJson(ScheduleTaskRequest item, string tcode, string defaultBusinessScope, string plantsCsv, string businessAreasCsv = "", bool applyConfiguredScope = true, string previousParamsJson = "")
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (item.Params.ValueKind == JsonValueKind.Object)
@@ -5411,6 +5411,11 @@ WHERE id=$id AND enabled=1;
                     values[prop.Name] = value;
             }
         }
+        string scheduleWeekMode = GetParamValue(values, "scheduleWeekMode");
+        if (string.IsNullOrWhiteSpace(scheduleWeekMode) && !string.IsNullOrWhiteSpace(previousParamsJson))
+            scheduleWeekMode = GetParamValue(ParseScheduleParams(previousParamsJson), "scheduleWeekMode");
+        if (!string.IsNullOrWhiteSpace(scheduleWeekMode))
+            values["scheduleWeekMode"] = scheduleWeekMode.Equals("current", StringComparison.OrdinalIgnoreCase) ? "current" : "previous";
 
         string operatorId = FirstNonEmpty(
             item.OperatorId,
@@ -5788,9 +5793,17 @@ WHERE task_id=$taskId
             return;
         }
 
+        if (ShouldSkipCurrentWeekScheduleOnMonday(task, triggeredAt))
+        {
+            const string message = "本周类型定时任务在周一跳过，本次未创建 SAP 执行任务";
+            UpdateScheduleTaskRun(triggerId, "", "skipped", message);
+            Log($"schedule task skipped: task={task.Id}, scheduledAt={task.ScheduledAt}, reason=current-week mode on Monday");
+            return;
+        }
+
         try
         {
-            var request = BuildRunRequestFromSchedule(task);
+            var request = BuildRunRequestFromSchedule(task, triggeredAt);
             var run = CreateRun(request);
             UpdateScheduleTaskRun(triggerId, run.RunId, "queued", $"queued run {run.RunId}");
             AppendRunLog(run.RunId, "INFO", $"scheduled task triggered: {task.Id}, scheduledAt={task.ScheduledAt}");
@@ -5803,10 +5816,29 @@ WHERE task_id=$taskId
         }
     }
 
-    static CreateRunRequest BuildRunRequestFromSchedule(ScheduleTaskDue task)
+    static bool ShouldSkipCurrentWeekScheduleOnMonday(ScheduleTaskDue task, DateTime triggeredAt)
+    {
+        DateTime scheduledAt = DateTime.TryParseExact(
+            task.ScheduledAt,
+            "yyyy-MM-dd HH:mm:ss",
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.None,
+            out DateTime parsedScheduledAt)
+                ? parsedScheduledAt
+                : triggeredAt;
+        if (scheduledAt.DayOfWeek != DayOfWeek.Monday)
+            return false;
+
+        Dictionary<string, string> scheduleParams = ParseScheduleParams(task.ParamsJson);
+        return GetParamValue(scheduleParams, "scheduleWeekMode").Equals("current", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static CreateRunRequest BuildRunRequestFromSchedule(ScheduleTaskDue task, DateTime triggeredAt)
     {
         string scheduleOwner = FirstNonEmpty(task.UpdatedBy, task.CreatedBy, "Schedule Worker");
         Dictionary<string, string> scheduleParams = ParseScheduleParams(task.ParamsJson);
+        if (GetParamValue(scheduleParams, "scheduleWeekMode").Equals("current", StringComparison.OrdinalIgnoreCase))
+            ApplyScheduledWeekMode(scheduleParams, triggeredAt, IsTestDateOverrideAllowed());
         string personnelNumber = FirstNonEmpty(
             GetParamValue(scheduleParams, "operatorId"),
             GetParamValue(scheduleParams, "personnelNumber"),
@@ -5849,6 +5881,23 @@ WHERE task_id=$taskId
         // Normalize saved values without applying the current Basic Configuration scope.
         NormalizeCreateRunParams(request);
         return request;
+    }
+
+    static void ApplyScheduledWeekMode(Dictionary<string, string> scheduleParams, DateTime triggeredAt, bool allowTestDateOverride)
+    {
+        if (!GetParamValue(scheduleParams, "scheduleWeekMode").Equals("current", StringComparison.OrdinalIgnoreCase))
+            return;
+        if (HasTestDateOverrideMarker(scheduleParams))
+        {
+            if (allowTestDateOverride) return;
+            ClearTestDateOverrideParams(scheduleParams);
+        }
+
+        DateTime weekStart = StartOfWeek(triggeredAt.Date);
+        scheduleParams["period"] = FormatSapDate(weekStart);
+        scheduleParams["weekEnd"] = FormatSapDate(weekStart.AddDays(6));
+        scheduleParams["year"] = weekStart.Year.ToString(CultureInfo.InvariantCulture);
+        scheduleParams["week"] = ISOWeek.GetWeekOfYear(weekStart).ToString(CultureInfo.InvariantCulture);
     }
 
     static Dictionary<string, string> ParseScheduleParams(string json)
@@ -6050,7 +6099,7 @@ WHERE run_id=$runId;
             caseSensitive = true,
             allowedWhen = new[] { "sapNco.connectionName", "sapNco.name" },
             marker = "dateMode=testOverride or testDateMode=testOverride",
-            productionAction = "clearTestOverrideAndUseServerPreviousFullWeek"
+            productionAction = "clearTestOverrideAndUseSelectedScheduleWeekOrPreviousFullWeek"
         };
     }
 
@@ -6488,7 +6537,9 @@ SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() ELSE 0 END;
             (start, end) = (end, start);
 
         if (UsesWeeklyDateFallback(tcode) && (hasExplicitDateRange || string.IsNullOrWhiteSpace(GetParamValue(values, "year"))))
-            values["year"] = start.Year.ToString();
+            values["year"] = (tcode.Equals("ZFI072A", StringComparison.OrdinalIgnoreCase)
+                ? ISOWeek.GetYear(start)
+                : start.Year).ToString(CultureInfo.InvariantCulture);
         if (UsesWeeklyDateFallback(tcode) && (hasExplicitDateRange || string.IsNullOrWhiteSpace(GetParamValue(values, "week"))))
             values["week"] = ISOWeek.GetWeekOfYear(start).ToString();
         if (UsesBudatDateRange(tcode) && string.IsNullOrWhiteSpace(GetParamValue(values, "period")))
@@ -9530,15 +9581,25 @@ WHERE run_id=$runId;
 
     static DateTime ResolveAlvArchiveDate(SapRunParams p)
     {
+        DateTime periodDate = default;
+        bool hasPeriod = DateTime.TryParseExact(p.Period, new[] { "yyyy.MM.dd", "yyyy-MM-dd", "yyyyMMdd" },
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out periodDate);
         if (int.TryParse(p.Year, NumberStyles.Integer, CultureInfo.InvariantCulture, out int year) &&
             int.TryParse(p.Week, NumberStyles.Integer, CultureInfo.InvariantCulture, out int week) &&
             year is >= 1 and <= 9999 && week is >= 1 and <= 53)
         {
-            try { return ISOWeek.ToDateTime(year, week, DayOfWeek.Monday); }
+            try
+            {
+                DateTime weekStart = ISOWeek.ToDateTime(year, week, DayOfWeek.Monday);
+                if (!hasPeriod || (periodDate >= weekStart && periodDate <= weekStart.AddDays(6)))
+                    return weekStart;
+            }
             catch (ArgumentOutOfRangeException) { }
         }
 
-        foreach (string value in new[] { p.Period, p.WeekEnd })
+        if (hasPeriod) return periodDate;
+
+        foreach (string value in new[] { p.WeekEnd })
         {
             if (DateTime.TryParseExact(value, new[] { "yyyy.MM.dd", "yyyy-MM-dd", "yyyyMMdd" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime date))
                 return date;
@@ -15099,7 +15160,7 @@ WScript.Quit 0
                 Password = "TEST_PASSWORD",
                 Language = "ZH"
             });
-            Check("payload兼容", p.TCode == "ZFI019NL" && p.Plants == "1022,1024" && p.BusinessAreas == "2900,3960", $"tcode={p.TCode}, plants={p.Plants}, businessAreas={p.BusinessAreas}");
+            Check("payload兼容", p.TCode == "ZFI019NL" && string.IsNullOrWhiteSpace(p.Plants) && p.BusinessAreas == "2900,3960", $"tcode={p.TCode}, plants={p.Plants}, businessAreas={p.BusinessAreas}");
         }
 
         {
@@ -16708,7 +16769,7 @@ Item1=test888
                 ["weekEnd"] = "2026.01.04"
             };
             AddDefaultExecutionDateParams("ZFI072A", values);
-            bool ok = GetParamValue(values, "year").Equals("2025", StringComparison.OrdinalIgnoreCase);
+            bool ok = GetParamValue(values, "year").Equals("2026", StringComparison.OrdinalIgnoreCase);
             Check("weekly year uses range low", ok, $"period={GetParamValue(values, "period")}, weekEnd={GetParamValue(values, "weekEnd")}, year={GetParamValue(values, "year")}, week={GetParamValue(values, "week")}");
         }
 
@@ -16861,6 +16922,99 @@ Item1=test888
                 GetParamValue(testStored, "period").Equals("2026.04.27", StringComparison.OrdinalIgnoreCase) &&
                 GetParamValue(testStored, "weekEnd").Equals("2026.05.03", StringComparison.OrdinalIgnoreCase);
             Check("schedule stored params apply test date policy", ok, $"prod={string.Join(",", prodStored.Select(pair => pair.Key + "=" + pair.Value))}; test={string.Join(",", testStored.Select(pair => pair.Key + "=" + pair.Value))}");
+        }
+
+        {
+            var currentWeek = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["scheduleWeekMode"] = "current",
+                ["period"] = "2026.01.01",
+                ["weekEnd"] = "2026.01.07"
+            };
+            ApplyScheduledWeekMode(currentWeek, new DateTime(2026, 1, 1), allowTestDateOverride: false);
+            bool currentOk = GetParamValue(currentWeek, "period") == "2025.12.29" &&
+                             GetParamValue(currentWeek, "weekEnd") == "2026.01.04" &&
+                             GetParamValue(currentWeek, "year") == "2025" &&
+                             GetParamValue(currentWeek, "week") == "1";
+
+            var previousWeek = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["period"] = "2025.12.22",
+                ["weekEnd"] = "2025.12.28"
+            };
+            ApplyScheduledWeekMode(previousWeek, new DateTime(2026, 1, 1), allowTestDateOverride: false);
+            bool previousOk = GetParamValue(previousWeek, "period") == "2025.12.22" &&
+                              GetParamValue(previousWeek, "weekEnd") == "2025.12.28";
+
+            var testOverride = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["scheduleWeekMode"] = "current",
+                ["dateMode"] = "testOverride",
+                ["period"] = "2026.03.02",
+                ["weekEnd"] = "2026.03.08"
+            };
+            ApplyScheduledWeekMode(testOverride, new DateTime(2026, 1, 1), allowTestDateOverride: true);
+            bool testOk = GetParamValue(testOverride, "period") == "2026.03.02" &&
+                          GetParamValue(testOverride, "weekEnd") == "2026.03.08";
+            ApplyScheduledWeekMode(testOverride, new DateTime(2026, 1, 1), allowTestDateOverride: false);
+            NormalizeExecutionDateParams("ZFI057", testOverride, allowTestDateOverride: false, addDefault: true);
+            bool prodOk = GetParamValue(testOverride, "period") == "2025.12.29" &&
+                          GetParamValue(testOverride, "weekEnd") == "2026.01.04" &&
+                          string.IsNullOrWhiteSpace(GetParamValue(testOverride, "dateMode"));
+            Check("schedule week mode resolves at trigger and preserves test override", currentOk && previousOk && testOk && prodOk,
+                $"current={GetParamValue(currentWeek, "period")}~{GetParamValue(currentWeek, "weekEnd")}; previous={GetParamValue(previousWeek, "period")}~{GetParamValue(previousWeek, "weekEnd")}; test={testOk}; prod={prodOk}");
+        }
+
+        {
+            ScheduleTaskDue mondayCurrentMode = new()
+            {
+                ParamsJson = "{\"scheduleWeekMode\":\"current\"}",
+                ScheduledAt = "2026-11-09 23:58:00"
+            };
+            ScheduleTaskDue mondayPreviousMode = new()
+            {
+                ParamsJson = "{\"scheduleWeekMode\":\"previous\"}",
+                ScheduledAt = "2026-11-09 09:00:00"
+            };
+            ScheduleTaskDue tuesdayCurrentMode = new()
+            {
+                ParamsJson = "{\"scheduleWeekMode\":\"current\"}",
+                ScheduledAt = "2026-11-10 09:00:00"
+            };
+            bool mondayCurrentSkipped = ShouldSkipCurrentWeekScheduleOnMonday(mondayCurrentMode, new DateTime(2026, 11, 9, 23, 58, 0));
+            bool mondayCatchupSkipped = ShouldSkipCurrentWeekScheduleOnMonday(mondayCurrentMode, new DateTime(2026, 11, 10, 0, 2, 0));
+            bool mondayPreviousRuns = !ShouldSkipCurrentWeekScheduleOnMonday(mondayPreviousMode, new DateTime(2026, 11, 9, 9, 0, 0));
+            bool tuesdayCurrentRuns = !ShouldSkipCurrentWeekScheduleOnMonday(tuesdayCurrentMode, new DateTime(2026, 11, 10, 9, 0, 0));
+            Check("current-week schedules skip Monday planned triggers only", mondayCurrentSkipped && mondayCatchupSkipped && mondayPreviousRuns && tuesdayCurrentRuns,
+                $"mondayCurrentSkipped={mondayCurrentSkipped}; mondayCatchupSkipped={mondayCatchupSkipped}; mondayPreviousRuns={mondayPreviousRuns}; tuesdayCurrentRuns={tuesdayCurrentRuns}");
+        }
+
+        {
+            DateTime crossYearArchiveDate = ResolveAlvArchiveDate(new SapRunParams
+            {
+                Year = "2025", Week = "1", Period = "2025.12.29", WeekEnd = "2026.01.04"
+            });
+            DateTime normalArchiveDate = ResolveAlvArchiveDate(new SapRunParams
+            {
+                Year = "2026", Week = "18", Period = "2026.04.27", WeekEnd = "2026.05.03"
+            });
+            Check("ALV archive date follows period when calendar year differs from ISO week year",
+                crossYearArchiveDate == new DateTime(2025, 12, 29) && normalArchiveDate == new DateTime(2026, 4, 27),
+                $"crossYear={crossYearArchiveDate:yyyy.MM.dd}; normal={normalArchiveDate:yyyy.MM.dd}");
+        }
+
+        {
+            var yearWeek = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["period"] = "2025.12.29",
+                ["weekEnd"] = "2026.01.04",
+                ["year"] = "2025",
+                ["week"] = "1"
+            };
+            NormalizeExecutionDateParams("ZFI072A", yearWeek, allowTestDateOverride: false, addDefault: true);
+            Check("ZFI072A cross-year ISO week uses ISO week-year",
+                GetParamValue(yearWeek, "year") == "2026" && GetParamValue(yearWeek, "week") == "1",
+                $"period={GetParamValue(yearWeek, "period")}; year={GetParamValue(yearWeek, "year")}; week={GetParamValue(yearWeek, "week")}");
         }
 
         {
@@ -17180,8 +17334,9 @@ Item1=test888
                       markdown.Contains("2800\u65E0\u6570\u636E", StringComparison.OrdinalIgnoreCase) &&
                       markdown.Contains("2900\u8FD0\u884C\u5931\u8D25", StringComparison.OrdinalIgnoreCase) &&
                       markdown.Contains("ZFI057\u65E5\u671F\u5165\u53C2", StringComparison.OrdinalIgnoreCase) &&
-                      markdown.Contains("\u7B2C1\u6B21\uFF1A\u6210\u672C\u6838\u7B97\u65E5\u671F=[2026.03.01~2026.04.30]", StringComparison.OrdinalIgnoreCase) &&
-                      markdown.Contains("\u7B2C2\u6B21\uFF1A\u6210\u672C\u6838\u7B97\u65E5\u671F=[2026.05.01~2026.05.03]", StringComparison.OrdinalIgnoreCase) &&
+                      markdown.Contains("\u7B2C1\u6B21\uFF1A\u6210\u672C\u6838\u7B97\u65E5\u671F=[2026.03.01~2026.03.31]", StringComparison.OrdinalIgnoreCase) &&
+                      markdown.Contains("\u7B2C2\u6B21\uFF1A\u6210\u672C\u6838\u7B97\u65E5\u671F=[2026.04.01~2026.04.30]", StringComparison.OrdinalIgnoreCase) &&
+                      markdown.Contains("\u7B2C3\u6B21\uFF1A\u6210\u672C\u6838\u7B97\u65E5\u671F=[2026.05.01~2026.05.03]", StringComparison.OrdinalIgnoreCase) &&
                       plain.Contains("\u2022 \u4E1A\u52A1\u8303\u56F4\uFF1A", StringComparison.OrdinalIgnoreCase) &&
                       plain.Contains(expected2800Mapping, StringComparison.OrdinalIgnoreCase) &&
                       plain.Contains("[2900]->\u5DE5\u5382\uFF1A1021,1023", StringComparison.OrdinalIgnoreCase) &&

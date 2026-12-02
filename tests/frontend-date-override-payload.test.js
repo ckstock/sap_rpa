@@ -407,6 +407,7 @@ async function captureRunParams(setup) {
   assert.equal(schedulePayload.params.week, "18");
   assert.equal(schedulePayload.weekday, "thursday");
   assert.equal(schedulePayload.frequencyText, "每周四");
+  assert.equal(schedulePayload.params.scheduleWeekMode, "previous");
   assert.equal(Object.prototype.hasOwnProperty.call(schedulePayload.params, "weekday"), false);
 
   const newSchedulePayload = await runInPortal(`
@@ -427,6 +428,7 @@ async function captureRunParams(setup) {
       scheduleFactoryGroup: { value: "PINGHU_ALL" },
       schedulePlants: { value: "1022,1024" },
       scheduleFrequency: { value: "weekly" },
+      scheduleWeekMode: { value: "current" },
       scheduleWeekday: { value: "tuesday" },
       scheduleEnabled: { checked: true },
       scheduleTime: { value: "20:00" },
@@ -439,6 +441,47 @@ async function captureRunParams(setup) {
     return buildScheduleConfigPayload();
   `);
   assert.equal(newSchedulePayload.id, "", "new schedule payload must let the API allocate a non-colliding id");
+  assert.equal(newSchedulePayload.params.scheduleWeekMode, "current");
+  assert.equal(Object.prototype.hasOwnProperty.call(newSchedulePayload.params, "period"), false,
+    "current-week dates must be resolved at trigger time");
+
+  const scheduleRanges = await runInPortal(`
+    state.bridge.defaultExecutionDateRange = { period: "2025.12.22", weekEnd: "2025.12.28" };
+    return {
+      previous: getScheduledWeekDateRange("previous"),
+      current: getScheduledWeekDateRange("current"),
+      legacy: getScheduledWeekDateRange(),
+      preview: getScheduleScopeChips({ tCode: "ZFIR034", params: { scheduleWeekMode: "current" } }),
+      stored: getScheduleScopeChips({ tCode: "ZFIR034", params: { period: "2026.03.02", weekEnd: "2026.03.08" } })
+    };
+  `);
+  assert.equal(scheduleRanges.previous.period, "2025.12.22");
+  assert.equal(scheduleRanges.legacy.weekEnd, "2025.12.28");
+  assert.equal(scheduleRanges.current.period, "2025.12.29");
+  assert.equal(scheduleRanges.current.weekEnd, "2026.01.04");
+  assert.match(scheduleRanges.preview, /2025\.12\.29/);
+  assert.match(scheduleRanges.preview, /2026\.01\.04/);
+  assert.match(scheduleRanges.stored, /2026\.03\.02/);
+  assert.match(scheduleRanges.stored, /2026\.03\.08/);
+
+  const editedScheduleModes = await runInPortal(`
+    state.bridge.allowTestDateOverride = false;
+    const oldTask = normalizeScheduleTaskFromApi({
+      id: "SCH-OLD", tcode: "ZFI148", factoryGroup: "PINGHU_ALL", plants: ["1022"],
+      paramsJson: '{"plants":"1022"}'
+    });
+    const currentTask = normalizeScheduleTaskFromApi({
+      id: "SCH-CURRENT", tcode: "ZFI148", factoryGroup: "PINGHU_ALL", plants: ["1022"],
+      paramsJson: '{"plants":"1022","scheduleWeekMode":"current"}'
+    });
+    scheduleTasks = [oldTask, currentTask];
+    openScheduleModal("SCH-OLD");
+    const oldMode = state.scheduleForm.scheduleWeekMode;
+    openScheduleModal("SCH-CURRENT");
+    return { oldMode, currentMode: state.scheduleForm.scheduleWeekMode };
+  `);
+  assert.equal(editedScheduleModes.oldMode, "previous");
+  assert.equal(editedScheduleModes.currentMode, "current");
 
   const saveNewScheduleCall = await runInPortal(`
     let calls = [];

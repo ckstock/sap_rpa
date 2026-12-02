@@ -295,6 +295,18 @@
       };
     }
 
+    function getScheduledWeekDateRange(mode = "previous") {
+      const previous = getServerDefaultExecutionDateRange();
+      if (mode !== "current") return previous;
+      const previousEnd = parseDateInputValue(previous.weekEnd)
+        || parseDateInputValue(getLastFullWeekDateRange().weekEnd);
+      const start = new Date(previousEnd);
+      start.setDate(start.getDate() + 1);
+      const end = new Date(start);
+      end.setDate(end.getDate() + 6);
+      return { period: formatSapDateValue(start), weekEnd: formatSapDateValue(end) };
+    }
+
     function stripBearerPrefix(value) {
       return String(value || "").trim().replace(/^Bearer\s+/i, "");
     }

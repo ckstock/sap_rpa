@@ -88,6 +88,11 @@
       });
       const scheduleTime = document.getElementById("scheduleTime");
       if (scheduleTime) scheduleTime.addEventListener("input", () => { state.scheduleForm.execTime = scheduleTime.value; });
+      const scheduleWeekMode = document.getElementById("scheduleWeekMode");
+      if (scheduleWeekMode) scheduleWeekMode.addEventListener("change", () => {
+        state.scheduleForm.scheduleWeekMode = scheduleWeekMode.value === "current" ? "current" : "previous";
+        render();
+      });
       const scheduleFrequency = document.getElementById("scheduleFrequency");
       if (scheduleFrequency) scheduleFrequency.addEventListener("change", () => {
         state.scheduleForm.frequency = scheduleFrequency.value;
@@ -337,6 +342,7 @@
           plants: getScheduleRangeValuesForTask(task),
           execTime: task.time || "20:00",
           frequency: taskFrequency,
+          scheduleWeekMode: task.params?.scheduleWeekMode === "current" ? "current" : "previous",
           weekday: taskFrequency === "weekly" || taskFrequency === "monthly"
             ? normalizeScheduleWeekday(task.weekday || task.weekDay || task.dayOfWeek || task.scheduleWeekday || task.frequency, taskFrequency === "weekly" ? "monday" : "")
             : "",
@@ -367,6 +373,7 @@
           plants: getRuleRangeKind(getTCode(tCode)) === "dateRange" ? [] : getDefaultRunRangeForTCode(tCode, defaultGroup),
           execTime: "20:00",
           frequency: state.scheduleForm.frequency || "weekly",
+          scheduleWeekMode: "previous",
           weekday: "monday",
           notifyStart: true,
           notifySuccess: true,

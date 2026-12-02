@@ -908,7 +908,7 @@
             <div style="height:14px"></div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>任务 ID</th><th>任务名称</th><th>事务码</th><th>业务范围</th><th>业务范围代码</th><th>工厂</th><th>时间</th><th>频率</th><th>状态</th><th>设置人</th><th>下次执行</th><th>操作</th></tr></thead>
+                <thead><tr><th>任务 ID</th><th>任务名称</th><th>事务码</th><th>业务范围</th><th>业务范围代码</th><th>工厂</th><th>时间</th><th>频率</th><th>日期类型</th><th>状态</th><th>设置人</th><th>下次执行</th><th>操作</th></tr></thead>
                 <tbody>${scheduleTasks.length ? scheduleTasks.map(task => `
                   <tr>
                     <td>${esc(task.id)}</td>
@@ -919,11 +919,12 @@
                     <td>${getScheduleScopeChips(task)}</td>
                     <td>${esc(task.time || "-")}</td>
                     <td>${esc(formatScheduleFrequency(task.frequencyCode || task.frequency, task.weekday) || "-")}</td>
+                    <td>${task.params?.scheduleWeekMode === "current" ? "本周" : "上周"}</td>
                     <td><span class="tag ${getScheduleStatusClass(task.status)}">${esc(task.status || "-")}</span></td>
                     <td><span class="tag info">${esc(getScheduleSetterName(task))}</span></td>
                     <td>${esc(task.next || "-")}</td>
                     <td><span class="inline-actions"><button class="btn small" data-action="open-schedule-modal" data-schedule-id="${esc(task.id)}">${icon("pencil")}编辑</button><button class="btn small red" data-action="delete-schedule" data-schedule-id="${esc(task.id)}">${icon("trash-2")}删除</button></span></td>
-                  </tr>`).join("") : `<tr><td colspan="12" class="empty-cell">暂无定时任务配置</td></tr>`}</tbody>
+                  </tr>`).join("") : `<tr><td colspan="13" class="empty-cell">暂无定时任务配置</td></tr>`}</tbody>
               </table>
             </div>
           </div>
@@ -1219,9 +1220,10 @@
       const rangeKind = getRuleRangeKind(getTCode(task?.tCode || ""));
       if (rangeKind === "dateRange") {
         const params = task?.params || {};
-        const range = params.period && params.weekEnd
+        const hasTestDate = String(params.dateMode || params.testDateMode || "").toLowerCase() === "testoverride";
+        const range = params.period && params.weekEnd && (hasTestDate || params.scheduleWeekMode !== "current")
           ? { period: params.period, weekEnd: params.weekEnd }
-          : getLastFullWeekDateRange();
+          : getScheduledWeekDateRange(params.scheduleWeekMode);
         return renderCodeChips([`开始 ${range.period}`, `截止 ${range.weekEnd}`]);
       }
       if (rangeKind === "businessArea") return renderCodeChips(getScheduleBusinessAreas(task));
@@ -1278,6 +1280,8 @@
       const businessAreas = isDateRange ? [] : (isBusinessAreaRange ? rangeValue : getBusinessAreasForSelection(tCode, plantsValue, factoryGroup));
       if (tCode === "ZFI057" && businessAreas.length === 0) throw new Error("ZFI057 至少需要一个业务范围代码");
       const frequency = scheduleFrequencyCode(readInputValue("scheduleFrequency") || state.scheduleForm.frequency || "weekly");
+      const scheduleWeekMode = readInputValue("scheduleWeekMode") === "current" ? "current" : "previous";
+      const dateRule = isDateRange ? (scheduleWeekMode === "current" ? "CURRENT_FULL_WEEK_BY_SYSTEM_DATE" : "LAST_FULL_WEEK_BY_SYSTEM_DATE") : "";
       const scheduleWeekdayInput = document.getElementById("scheduleWeekday");
       const scheduleWeekdayRaw = scheduleWeekdayInput ? scheduleWeekdayInput.value : state.scheduleForm.weekday;
       const weekday = frequency === "weekly" || frequency === "monthly"
@@ -1313,7 +1317,7 @@
         businessAreas,
         businessAreasCsv: businessAreas.join(","),
         rangeKind: isDateRange ? "dateRange" : (isBusinessAreaRange ? "businessArea" : "plant"),
-        dateRule: isDateRange ? "LAST_FULL_WEEK_BY_SYSTEM_DATE" : "",
+        dateRule,
         time: readInputValue("scheduleTime") || "20:00",
         execTime: readInputValue("scheduleTime") || "20:00",
         frequency,
@@ -1330,8 +1334,9 @@
           factoryCodes: plantsValue.join(","),
           businessAreas: businessAreas.join(","),
           runStrategy: tCode === "ZFI057" ? "auto3step" : scheduleRunStrategy,
+          scheduleWeekMode,
           rangeKind: isDateRange ? "dateRange" : (isBusinessAreaRange ? "businessArea" : ""),
-          dateRule: isDateRange ? "LAST_FULL_WEEK_BY_SYSTEM_DATE" : "",
+          dateRule,
           factoryGroup
         },
         enabled,
@@ -1431,7 +1436,8 @@
           ? getDefaultRunRangeForTCode(state.scheduleForm.tCode, state.scheduleForm.factoryGroup)
           : normalizeRulePlantList(state.scheduleForm.plants);
         const scheduleAreas = isDateRange ? [] : (isBusinessAreaRange ? schedulePlants : getBusinessAreasForSelection(state.scheduleForm.tCode, schedulePlants, state.scheduleForm.factoryGroup));
-        const scheduleRange = getLastFullWeekDateRange();
+        const scheduleRange = buildTestDateOverrideForTCode(state.scheduleForm.tCode, state.scheduleForm)
+          || getScheduledWeekDateRange(state.scheduleForm.scheduleWeekMode);
         const scheduleTestDateOverride = renderScheduleTestDateOverrideControl(state.scheduleForm.tCode);
         const scheduleFrequencyValue = scheduleFrequencyCode(state.scheduleForm.frequency || "weekly");
         const scheduleWeekdayFallback = scheduleFrequencyValue === "weekly" ? "monday" : "";
@@ -1447,7 +1453,7 @@
                     <div class="schedule-plant-title">日期范围</div>
                     <input type="hidden" id="schedulePlants" value="">
                     <div id="schedulePlantChips" class="area-chips">${renderCodeChips([`开始 ${scheduleRange.period}`, `截止 ${scheduleRange.weekEnd}`])}</div>
-                    <div class="table-hint">实际定时触发时按服务器系统日期重新计算上一完整周。</div>
+                    <div class="table-hint">实际定时触发时按所选日期类型重新计算周一至周日。</div>
                   </div>` : fixedBusinessAreas ? `
                   <div class="schedule-plant-preview">
                     <div class="schedule-plant-title">固定业务范围代码</div>
@@ -1482,6 +1488,7 @@
                   <div class="field"><label>业务范围</label><select id="scheduleFactoryGroup">${factoryGroups.map(group => `<option value="${group.id}" ${state.scheduleForm.factoryGroup === group.id ? "selected" : ""}>${getFactoryGroup(group.id).name}</option>`).join("")}</select></div>
                   <div class="field"><label>执行时间</label><input id="scheduleTime" type="time" value="${esc(state.scheduleForm.execTime)}"></div>
                   <div class="field"><label>执行频率</label><select id="scheduleFrequency"><option value="daily" ${scheduleFrequencyValue === "daily" ? "selected" : ""}>每天</option><option value="weekly" ${scheduleFrequencyValue === "weekly" ? "selected" : ""}>每周</option><option value="monthly" ${scheduleFrequencyValue === "monthly" ? "selected" : ""}>每月</option></select></div>
+                  <div class="field"><label>日期类型</label><select id="scheduleWeekMode"><option value="previous" ${state.scheduleForm.scheduleWeekMode !== "current" ? "selected" : ""}>上周</option><option value="current" ${state.scheduleForm.scheduleWeekMode === "current" ? "selected" : ""}>本周</option></select></div>
 ${scheduleWeekdayControl}
                   <div class="field"><label>状态</label><label class="radio-chip"><input id="scheduleEnabled" type="checkbox" ${state.scheduleForm.enabled === false ? "" : "checked"}>启用</label></div>
 ${scheduleScopeEditor}

@@ -99,6 +99,7 @@
         execTime: "20:00",
         frequency: "weekly",
         weekday: "monday",
+        scheduleWeekMode: "previous",
         notifyStart: true,
         notifySuccess: true,
         notifyFail: true,
