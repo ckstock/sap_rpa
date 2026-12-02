@@ -1,0 +1,8 @@
+{
+  "runtime_root": "D:\\RPA",
+  "database": "D:\\RPA\\data\\sap-rpa-config.db",
+  "dotnet": "D:\\RPA\\.dotnet\\dotnet.exe",
+  "threshold_percent": 85,
+  "earliest_time": "07:30",
+  "recipients": ["11464769", "11297146"]
+}

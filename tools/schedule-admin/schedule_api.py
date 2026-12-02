@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ _SAFE_PARAM_KEYS = (
     "rangeKind",
     "runStrategy",
     "dateRule",
+    "scheduleWeekMode",
     "period",
     "weekEnd",
     "startDate",
@@ -134,6 +136,14 @@ def _safe_params(item: dict[str, Any]) -> dict[str, Any]:
     return {key: raw[key] for key in _SAFE_PARAM_KEYS if key in raw and raw[key] not in (None, "", [], {})}
 
 
+def _schedule_fingerprint(item: dict[str, Any]) -> str:
+    snapshot = {key: value for key, value in item.items()
+                if key not in {"nextRunAt", "nextExecutionTime", "paramsJson", "params_json", "params"}}
+    snapshot["params"] = _params_dict(item)
+    payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class ScheduleTask:
     task_id: str
@@ -148,11 +158,13 @@ class ScheduleTask:
     frequency: str
     weekday_label: str
     run_time: str
+    schedule_week_mode: str
     enabled: bool
     next_run_at: str
     created_at: str
     updated_at: str
     safe_params: dict[str, Any]
+    snapshot_fingerprint: str
 
     @property
     def owner(self) -> str:
@@ -161,6 +173,13 @@ class ScheduleTask:
     @property
     def personnel_text(self) -> str:
         return ", ".join(self.personnel_numbers)
+
+    @property
+    def week_mode_label(self) -> str:
+        return "本周" if self.schedule_week_mode == "current" else "上周"
+
+    def deletion_fingerprint(self) -> tuple[Any, ...]:
+        return (self.task_id, self.snapshot_fingerprint)
 
     @classmethod
     def from_api(cls, item: dict[str, Any]) -> "ScheduleTask":
@@ -177,11 +196,13 @@ class ScheduleTask:
             frequency=_first_text(item, "frequency", "scheduleType"),
             weekday_label=_first_text(item, "weekdayLabel", "weekday", "dayOfWeek"),
             run_time=_first_text(item, "time", "runTime", "execTime"),
+            schedule_week_mode="current" if _first_text(_params_dict(item), "scheduleWeekMode").casefold() == "current" else "previous",
             enabled=bool(item.get("enabled", str(item.get("status", "")).lower() == "enabled")),
             next_run_at=_first_text(item, "nextRunAt", "nextExecutionTime", "next"),
             created_at=_first_text(item, "createdAt", "created_at"),
             updated_at=_first_text(item, "updatedAt", "updated_at"),
             safe_params=_safe_params(item),
+            snapshot_fingerprint=_schedule_fingerprint(item),
         )
 
     def detail_text(self) -> str:
@@ -198,6 +219,7 @@ class ScheduleTask:
             ("业务范围", ", ".join(self.business_areas) or "-"),
             ("频率", " ".join(part for part in (self.frequency, self.weekday_label) if part) or "-"),
             ("执行时间", self.run_time or "-"),
+            ("日期类型", self.week_mode_label),
             ("下次执行", self.next_run_at or "-"),
             ("创建时间", self.created_at or "-"),
             ("更新时间", self.updated_at or "-"),
@@ -219,6 +241,8 @@ class ScheduleFilters:
     personnel_number: str = ""
     task_id: str = ""
     tcode: str = ""
+    week_mode: str = ""
+    status: str = ""
 
 
 def filter_tasks(tasks: Iterable[ScheduleTask], filters: ScheduleFilters) -> list[ScheduleTask]:
@@ -245,8 +269,21 @@ def filter_tasks(tasks: Iterable[ScheduleTask], filters: ScheduleFilters) -> lis
             continue
         if tcode and tcode not in task.tcode.casefold():
             continue
+        if filters.week_mode and filters.week_mode != task.schedule_week_mode:
+            continue
+        if filters.status == "enabled" and not task.enabled:
+            continue
+        if filters.status == "disabled" and task.enabled:
+            continue
         result.append(task)
     return result
+
+
+def changed_delete_selections(selected: Iterable[ScheduleTask], current: Iterable[ScheduleTask]) -> list[str]:
+    current_by_id = {task.task_id: task for task in current}
+    return [task.task_id for task in selected
+            if task.task_id not in current_by_id
+            or task.deletion_fingerprint() != current_by_id[task.task_id].deletion_fingerprint()]
 
 
 def parse_schedule_list(payload: Any) -> list[ScheduleTask]:

@@ -1,0 +1,6 @@
+state/
+logs/
+bridge/bin/
+bridge/obj/
+__pycache__/
+*.pyc

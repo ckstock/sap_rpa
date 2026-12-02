@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import unittest
@@ -10,6 +11,7 @@ from schedule_api import (
     ScheduleApiClient,
     ScheduleFilters,
     ScheduleTask,
+    changed_delete_selections,
     filter_tasks,
     normalize_api_base,
     parse_schedule_list,
@@ -32,6 +34,7 @@ SAMPLE = {
                     "operatorId": "90000001",
                     "businessAreas": "1440,1180",
                     "period": "2026.10.01",
+                    "scheduleWeekMode": "current",
                     "password": "must-not-display",
                     "appSecret": "must-not-display",
                 }
@@ -68,6 +71,8 @@ class ScheduleParsingTests(unittest.TestCase):
         self.assertEqual([task.task_id for task in tasks], ["SCH-019", "SCH-020"])
         self.assertEqual(tasks[0].personnel_numbers, ("90000001",))
         self.assertEqual(tasks[0].business_areas, ("1440", "1180"))
+        self.assertEqual(tasks[0].week_mode_label, "本周")
+        self.assertEqual(tasks[1].week_mode_label, "上周")
 
     def test_params_personnel_number_has_priority_over_transformed_dingtalk_id(self) -> None:
         payload = {
@@ -133,6 +138,7 @@ class ScheduleParsingTests(unittest.TestCase):
         detail = task.detail_text()
         self.assertIn("90000001", detail)
         self.assertIn("businessAreas", detail)
+        self.assertIn("日期类型：本周", detail)
         self.assertNotIn("must-not-display", detail)
         self.assertNotIn("password", detail)
         self.assertNotIn("appSecret", detail)
@@ -147,10 +153,42 @@ class ScheduleParsingTests(unittest.TestCase):
             (ScheduleFilters(task_id="019"), ["SCH-019"]),
             (ScheduleFilters(tcode="zfi019nl"), ["SCH-020"]),
             (ScheduleFilters(keyword="采购价"), ["SCH-019"]),
+            (ScheduleFilters(week_mode="current"), ["SCH-019"]),
+            (ScheduleFilters(week_mode="previous"), ["SCH-020"]),
+            (ScheduleFilters(status="enabled"), ["SCH-019"]),
+            (ScheduleFilters(status="disabled"), ["SCH-020"]),
         )
         for filters, expected in cases:
             with self.subTest(filters=filters):
                 self.assertEqual([task.task_id for task in filter_tasks(tasks, filters)], expected)
+
+    def test_delete_preflight_detects_changed_or_removed_tasks(self) -> None:
+        original = parse_schedule_list(SAMPLE)
+        self.assertEqual(changed_delete_selections(original, original), [])
+        self.assertEqual(changed_delete_selections([], original), [])
+
+        changed_payload = copy.deepcopy(SAMPLE)
+        changed_payload["scheduleTasks"][0]["updatedAt"] = "2026-11-10 12:00:00"
+        changed_payload["scheduleTasks"][1]["params"] = {"scheduleWeekMode": "current"}
+        changed = parse_schedule_list(changed_payload)
+        self.assertEqual(changed_delete_selections(original, changed), ["SCH-019", "SCH-020"])
+        self.assertEqual(changed_delete_selections(original, changed[:1]), ["SCH-019", "SCH-020"])
+
+    def test_delete_preflight_catches_same_second_notify_cron_and_hidden_param_changes(self) -> None:
+        original = parse_schedule_list(SAMPLE)
+        for update in (
+            lambda item: item["notify"].update(onStart=True),
+            lambda item: item.update(cron="0 20 * * 1"),
+            lambda item: item.update(paramsJson=item["paramsJson"].replace("2026.10.01", "2026.10.02")),
+        ):
+            with self.subTest(update=update):
+                payload = copy.deepcopy(SAMPLE)
+                update(payload["scheduleTasks"][0])
+                self.assertEqual(changed_delete_selections(original, parse_schedule_list(payload)), ["SCH-019"])
+
+        payload = copy.deepcopy(SAMPLE)
+        payload["scheduleTasks"][0]["nextRunAt"] = "2026-11-11 20:00:00"
+        self.assertEqual(changed_delete_selections(original, parse_schedule_list(payload)), [])
 
 
 class _Handler(BaseHTTPRequestHandler):

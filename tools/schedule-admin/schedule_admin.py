@@ -26,6 +26,7 @@ from schedule_api import (
     ScheduleApiClient,
     ScheduleFilters,
     ScheduleTask,
+    changed_delete_selections,
     filter_tasks,
     normalize_api_base,
 )
@@ -57,6 +58,8 @@ class ScheduleAdminApp(tk.Tk):
         self.personnel_var = tk.StringVar()
         self.task_id_var = tk.StringVar()
         self.tcode_var = tk.StringVar()
+        self.week_mode_var = tk.StringVar(value="全部")
+        self.filter_status_var = tk.StringVar(value="全部")
         self.summary_var = tk.StringVar(value="尚未加载")
         self.status_var = tk.StringVar(value="就绪")
 
@@ -97,6 +100,14 @@ class ScheduleAdminApp(tk.Tk):
             column += 2
         filters.columnconfigure(1, weight=1)
         ttk.Button(filters, text="清空", command=self.clear_filters).grid(row=0, column=column)
+        ttk.Label(filters, text="日期类型").grid(row=1, column=0, padx=(0, 4), pady=(8, 0), sticky="w")
+        week_mode = ttk.Combobox(filters, textvariable=self.week_mode_var, values=("全部", "上周", "本周"), state="readonly", width=12)
+        week_mode.grid(row=1, column=1, padx=(0, 12), pady=(8, 0), sticky="w")
+        week_mode.bind("<<ComboboxSelected>>", lambda _event: self.apply_filters())
+        ttk.Label(filters, text="任务状态").grid(row=1, column=2, padx=(0, 4), pady=(8, 0), sticky="w")
+        filter_status = ttk.Combobox(filters, textvariable=self.filter_status_var, values=("全部", "启用", "停用"), state="readonly", width=12)
+        filter_status.grid(row=1, column=3, padx=(0, 12), pady=(8, 0), sticky="w")
+        filter_status.bind("<<ComboboxSelected>>", lambda _event: self.apply_filters())
 
         toolbar = ttk.Frame(root)
         toolbar.grid(row=2, column=0, sticky="ew", pady=(10, 6))
@@ -112,7 +123,7 @@ class ScheduleAdminApp(tk.Tk):
         table_frame = ttk.Frame(panes)
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
-        columns = ("id", "name", "tcode", "owner", "personnel", "status", "schedule", "next")
+        columns = ("id", "name", "tcode", "owner", "personnel", "week_mode", "status", "schedule", "next")
         self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="extended")
         headings = {
             "id": "任务 ID",
@@ -120,11 +131,12 @@ class ScheduleAdminApp(tk.Tk):
             "tcode": "事务码",
             "owner": "设置人",
             "personnel": "人员编号",
+            "week_mode": "日期类型",
             "status": "状态",
             "schedule": "执行计划",
             "next": "下次执行",
         }
-        widths = {"id": 90, "name": 250, "tcode": 90, "owner": 180, "personnel": 105, "status": 65, "schedule": 135, "next": 155}
+        widths = {"id": 90, "name": 250, "tcode": 90, "owner": 180, "personnel": 105, "week_mode": 75, "status": 65, "schedule": 135, "next": 155}
         for key in columns:
             self.tree.heading(key, text=headings[key], command=lambda k=key: self._sort_by(k))
             self.tree.column(key, width=widths[key], minwidth=55, stretch=key in {"name", "owner"})
@@ -181,6 +193,17 @@ class ScheduleAdminApp(tk.Tk):
                     self.task_by_id = {task.task_id: task for task in self.tasks}
                     self.apply_filters()
                     self.status_var.set(f"已从 {normalize_api_base(self.api_base_var.get())} 加载 {len(self.tasks)} 个任务")
+                elif result.action == "preflight_delete":
+                    selected_tasks, fresh_tasks = result.value  # type: ignore[misc]
+                    changed = changed_delete_selections(selected_tasks, fresh_tasks)
+                    if changed:
+                        self.tasks = fresh_tasks
+                        self.task_by_id = {task.task_id: task for task in self.tasks}
+                        self.apply_filters()
+                        self.status_var.set("所选任务已变化，已刷新列表；请重新核对后选择")
+                        messagebox.showwarning("任务已变化", "以下任务已修改或删除，本次未删除任何任务：\n" + "、".join(changed), parent=self)
+                    else:
+                        self._confirm_delete(selected_tasks)
                 elif result.action == "delete":
                     deleted, removed_queued, failures = result.value  # type: ignore[misc]
                     self.status_var.set(f"已删除 {deleted} 个任务；同步移除 {removed_queued} 个排队任务")
@@ -217,6 +240,8 @@ class ScheduleAdminApp(tk.Tk):
     def clear_filters(self) -> None:
         for variable in (self.keyword_var, self.owner_var, self.personnel_var, self.task_id_var, self.tcode_var):
             variable.set("")
+        self.week_mode_var.set("全部")
+        self.filter_status_var.set("全部")
         self.apply_filters()
 
     def apply_filters(self) -> None:
@@ -226,6 +251,8 @@ class ScheduleAdminApp(tk.Tk):
             personnel_number=self.personnel_var.get(),
             task_id=self.task_id_var.get(),
             tcode=self.tcode_var.get(),
+            week_mode={"上周": "previous", "本周": "current"}.get(self.week_mode_var.get(), ""),
+            status={"启用": "enabled", "停用": "disabled"}.get(self.filter_status_var.get(), ""),
         )
         self.visible_tasks = filter_tasks(self.tasks, filters)
         self.tree.delete(*self.tree.get_children())
@@ -241,6 +268,7 @@ class ScheduleAdminApp(tk.Tk):
                     task.tcode,
                     task.owner,
                     task.personnel_text,
+                    task.week_mode_label,
                     "启用" if task.enabled else "停用",
                     schedule,
                     task.next_run_at,
@@ -285,28 +313,36 @@ class ScheduleAdminApp(tk.Tk):
         if not selected_ids:
             messagebox.showinfo("未选择任务", "请先选择需要删除的定时任务。", parent=self)
             return
-        preview = []
-        for task_id in selected_ids[:12]:
-            task = self.task_by_id.get(task_id)
-            preview.append(f"• {task_id}  {task.name if task else ''}")
-        if len(selected_ids) > 12:
-            preview.append(f"• 其余 {len(selected_ids) - 12} 个任务")
+        selected_tasks = [self.task_by_id[task_id] for task_id in selected_ids if task_id in self.task_by_id]
+        if not selected_tasks:
+            messagebox.showwarning("列表已变化", "请刷新并重新选择任务。", parent=self)
+            return
+        self.status_var.set(f"正在核对 {len(selected_tasks)} 个任务的最新状态...")
+        client = self._client()
+        self._run_worker("preflight_delete", lambda: (selected_tasks, client.list_schedules()))
+
+    def _confirm_delete(self, selected_tasks: list[ScheduleTask]) -> None:
+        preview = [f"• {task.task_id}  {task.name}  {task.owner}  {task.week_mode_label}" for task in selected_tasks[:12]]
+        if len(selected_tasks) > 12:
+            preview.append(f"• 其余 {len(selected_tasks) - 12} 个任务")
         prompt = (
-            f"确认彻底删除以下 {len(selected_ids)} 个定时任务？\n\n"
+            f"确认彻底删除以下 {len(selected_tasks)} 个定时任务？\n\n"
             + "\n".join(preview)
             + "\n\n删除会同步清理尚未开始的排队任务；正在运行和已完成的历史不会被删除。此操作不可撤销。"
         )
         if not messagebox.askyesno("确认删除", prompt, icon="warning", parent=self):
+            self.status_var.set("已取消删除，任务未修改")
             return
 
-        self.status_var.set(f"正在删除 {len(selected_ids)} 个任务...")
+        self.status_var.set(f"正在删除 {len(selected_tasks)} 个任务...")
         client = self._client()
 
         def delete_all() -> tuple[int, int, list[str]]:
             deleted = 0
             removed_queued = 0
             failures: list[str] = []
-            for task_id in selected_ids:
+            for task in selected_tasks:
+                task_id = task.task_id
                 try:
                     removed_queued += client.delete_schedule(task_id)
                     deleted += 1
